@@ -34,11 +34,8 @@ ScannerVector ScannerBuilder::GetScanners() {
 
   unique_ptr<vector<unique_ptr<ScanStrategy>>> strategies = make_unique<vector<unique_ptr<ScanStrategy>>>();
 
-  if (do_round_key_scan_) {
-    RoundKeyScan s = RoundKeyScan();
-    strategies->push_back(make_unique<RoundKeyScan>(s));
-  }
-
+  // Structural scanners first: duplicates are dropped on insertion, so the key keeps the richer
+  // record (handle, algorithm, components) instead of the bare one from the round-key search.
   if (do_crapi_structure_scan_) {
     CryptoAPIScan s = CryptoAPIScan();
     strategies->push_back(make_unique<CryptoAPIScan>(s));
@@ -46,6 +43,11 @@ ScannerVector ScannerBuilder::GetScanners() {
 
   if (do_cng_scan_) {
     strategies->push_back(make_unique<CNGScan>());
+  }
+
+  if (do_round_key_scan_) {
+    RoundKeyScan s = RoundKeyScan();
+    strategies->push_back(make_unique<RoundKeyScan>(s));
   }
 
   return ScannerVector(move(strategies));
