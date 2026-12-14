@@ -707,6 +707,25 @@ void ProcessCapturer::WriteBufferToFile(unsigned char* buffer, SIZE_T size, stri
   // ProcessCapturer::PrintMemory(buffer, size);
 }
 
+// Adds every committed, private, accessible region of the reservation that contains `address`.
+// A heap segment reserves a range and commits it in pieces as it grows, so its committed part is
+// not always one contiguous region; stopping at the first gap misses objects allocated later.
+static void AddAllocationRegions(HANDLE process, ULONG_PTR address, vector<HeapSegment>& heaps) {
+  MEMORY_BASIC_INFORMATION mbi;
+  if (!VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &mbi, sizeof(mbi))) return;
+  ULONG_PTR allocation = reinterpret_cast<ULONG_PTR>(mbi.AllocationBase);
+  ULONG_PTR current = allocation;
+  while (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(current), &mbi, sizeof(mbi)) &&
+         reinterpret_cast<ULONG_PTR>(mbi.AllocationBase) == allocation) {
+    ULONG_PTR base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress);
+    bool readable = !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && mbi.Protect != 0;
+    bool known = any_of(heaps.begin(), heaps.end(), [base](const HeapSegment& h) { return h.GetBaseAddress() == base; });
+    if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && readable && !known)
+      heaps.push_back(HeapSegment(base, mbi.RegionSize));
+    current = base + mbi.RegionSize;
+  }
+}
+
 ProgramResult ProcessCapturer::ExtendedHeapSearch(vector<HeapSegment> &heaps) {
   PEB peb; 
   ZeroMemory(&peb, sizeof(peb));
@@ -747,9 +766,7 @@ ProgramResult ProcessCapturer::ExtendedHeapSearch(vector<HeapSegment> &heaps) {
       if (result.IsOk() && bytes_read == sizeof(nt_heap::HEAP_SEGMENT)) {
         nt_heap::PHEAP_SEGMENT heap_segment = (nt_heap::PHEAP_SEGMENT) buffer.data();
         if ((void*) heap_segment->BaseAddress == mbi.BaseAddress) {
-          heaps.push_back(
-            HeapSegment((ULONG_PTR) address, GetRegionSize(proc_handle_, (ULONG_PTR) address))
-          );
+          AddAllocationRegions(proc_handle_, (ULONG_PTR) address, heaps);
         }
       } else printf("[x] Error copying the remote heap segment\n");
     }
@@ -778,15 +795,11 @@ ProgramResult ProcessCapturer::SimpleHeapSearch(vector<HeapSegment>& heaps) {
       he.dwSize = sizeof(HEAPENTRY32);
 
       if( Heap32First(&he, pid_, hl.th32HeapID )) {
-        SIZE_T original_block_amount = 0;
-        auto base = GetRegionStart(proc_handle_, he.dwAddress);
-        auto size = GetRegionSize(proc_handle_, he.dwAddress);
-
-        if (size != 0 && base != 0) {
-          heaps.push_back(
-            HeapSegment(base, size)
-          );
-        } else printf(" [x] Failed to acquire heap region size or base address\n");
+        // The heap handle is the base of its first segment; the first block may lie elsewhere.
+        size_t before = heaps.size();
+        AddAllocationRegions(proc_handle_, (ULONG_PTR) hl.th32HeapID, heaps);
+        AddAllocationRegions(proc_handle_, (ULONG_PTR) he.dwAddress, heaps);
+        if (heaps.size() == before) printf(" [x] Failed to acquire heap region size or base address\n");
       } else printf(" [x] Failed to query one of the heaps");
 
       hl.dwSize = sizeof(HEAPLIST32);
