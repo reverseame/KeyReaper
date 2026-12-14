@@ -65,7 +65,10 @@ ProgramResult InjectDLLOnProcess(DWORD pid, wstring w_dll_path) {
         HANDLE thread_handle = CreateRemoteThread(process, NULL, 0, load_library_func, remote_buffer, 0, NULL);
         if (!thread_handle) result = ErrorResult("[INJ] Failed to start a thread on the target process");
         else {
-          WaitForSingleObject(thread_handle, INFINITE);
+          // LoadLibraryW in the target needs its loader lock; if a suspended thread holds it (the
+          // target is paused with ntpause), the remote thread never finishes. Do not wait forever.
+          if (WaitForSingleObject(thread_handle, 15000) == WAIT_TIMEOUT)
+            result = ErrorResult("[INJ] Injected thread did not finish in 15 s (target suspended?)");
           CloseHandle(thread_handle);
         }
       } else result = ErrorResult("[INJ] Could not write into the remote buffer");
