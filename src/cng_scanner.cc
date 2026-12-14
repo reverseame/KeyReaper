@@ -257,42 +257,53 @@ void ExtractSecret(ULONG_PTR handle, const vector<BYTE>& obj, const cng::ObjectH
                                   map<string, vector<BYTE>>{}, false));
 }
 
+// Extracts the key material of one object; `handle` is the handle that points to it, or the object
+// itself when it was found without a handle.
+bool ExtractObject(ULONG_PTR handle, ULONG_PTR object, const unsigned char* heap, const HeapSegment& info,
+                   ProcessCapturer& capturer, KeySet& keys) {
+  vector<BYTE> head = Read(object, sizeof(cng::ObjectHeader), heap, info, capturer);
+  if (head.size() < sizeof(cng::ObjectHeader)) return false;
+  cng::ObjectHeader h = Get<cng::ObjectHeader>(head, 0);
+  if (h.size < sizeof(h) || h.size > 0x100000) return false;
+  DWORD interface_type = h.type >> 16;
+  bool symmetric = h.tag == cng::kSymmetricKeyTag && interface_type == cng::kCipherInterface;
+  bool asymmetric = (h.tag == cng::kRsaKeyTag || h.tag == cng::kEccKeyTag) && interface_type == cng::kAsymmetricInterface;
+  bool secret = h.tag == cng::kSecretTag;
+  if (!symmetric && !asymmetric && !secret) return false;
+  // Read a little past the declared size: the 'MSEC' secret runs beyond it (see cng.h).
+  vector<BYTE> obj = Read(object, min<size_t>(h.size + 0x80, kMaxObjectRead), heap, info, capturer);
+  if (obj.empty()) return false;
+  if (symmetric) ExtractSymmetric(handle, obj, h, keys);
+  else if (h.tag == cng::kRsaKeyTag) ExtractRsa(handle, ReachableInts(object, obj, heap, info, capturer), h, keys);
+  else if (h.tag == cng::kEccKeyTag) ExtractEcc(handle, ReachableInts(object, obj, heap, info, capturer), h, keys);
+  else ExtractSecret(handle, obj, h, keys);
+  return true;
+}
+
 }  // namespace
 
 KeySet CNGScan::Scan(unsigned char* input_buffer, HeapSegment heap_info, ProcessCapturer& capturer) const {
   KeySet keys;
-  size_t handles = 0;
+  size_t handles = 0, objects = 0;
   const size_t size = heap_info.GetSize();
   for (size_t off = 0; off + cng::kKeyHandleSize <= size; off += kPtr) {
-    DWORD hsize = *reinterpret_cast<DWORD*>(input_buffer + off);
-    DWORD htag = *reinterpret_cast<DWORD*>(input_buffer + off + 4);
-    bool is_key = hsize == cng::kKeyHandleSize && htag == cng::kKeyHandleTag;
-    bool is_secret = hsize == cng::kSecretHandleSize && htag == cng::kSecretHandleTag;
-    if (!is_key && !is_secret) continue;
-
-    ULONG_PTR handle = heap_info.GetBaseAddress() + off;
-    ULONG_PTR object = *reinterpret_cast<ULONG_PTR*>(input_buffer + off + cng::kHandleObjectOffset);
-    vector<BYTE> head = Read(object, sizeof(cng::ObjectHeader), input_buffer, heap_info, capturer);
-    if (head.size() < sizeof(cng::ObjectHeader)) continue;
-    cng::ObjectHeader h = Get<cng::ObjectHeader>(head, 0);
-    if (h.size < sizeof(h) || h.size > 0x100000) continue;
-    // Read a little past the declared size: the 'MSEC' secret runs beyond it (see cng.h).
-    vector<BYTE> obj = Read(object, min<size_t>(h.size + 0x80, kMaxObjectRead), input_buffer, heap_info, capturer);
-    if (obj.empty()) continue;
-    handles++;
-
-    DWORD interface_type = h.type >> 16;
-    if (is_key && h.tag == cng::kSymmetricKeyTag && interface_type == cng::kCipherInterface) {
-      ExtractSymmetric(handle, obj, h, keys);
-    } else if (is_key && h.tag == cng::kRsaKeyTag) {
-      ExtractRsa(handle, ReachableInts(object, obj, input_buffer, heap_info, capturer), h, keys);
-    } else if (is_key && h.tag == cng::kEccKeyTag) {
-      ExtractEcc(handle, ReachableInts(object, obj, input_buffer, heap_info, capturer), h, keys);
-    } else if (is_secret && h.tag == cng::kSecretTag) {
-      ExtractSecret(handle, obj, h, keys);
+    DWORD first = *reinterpret_cast<DWORD*>(input_buffer + off);
+    DWORD tag = *reinterpret_cast<DWORD*>(input_buffer + off + 4);
+    ULONG_PTR here = heap_info.GetBaseAddress() + off;
+    bool is_handle = (first == cng::kKeyHandleSize && tag == cng::kKeyHandleTag) ||
+                     (first == cng::kSecretHandleSize && tag == cng::kSecretHandleTag);
+    if (is_handle) {
+      // Handle and object may live in different heaps: follow the pointer.
+      ULONG_PTR object = *reinterpret_cast<ULONG_PTR*>(input_buffer + off + cng::kHandleObjectOffset);
+      handles += ExtractObject(here, object, input_buffer, heap_info, capturer, keys);
+    } else if (tag == cng::kSymmetricKeyTag || tag == cng::kRsaKeyTag || tag == cng::kEccKeyTag ||
+               tag == cng::kSecretTag) {
+      // Objects whose handle is in a heap we did not copy (or already freed) are found by their tag.
+      // Keys reached both ways are deduplicated by the key set.
+      objects += ExtractObject(here, here, input_buffer, heap_info, capturer, keys);
     }
   }
-  printf(" [i] %zu CNG handles followed, %zu keys extracted\n", handles, keys.size());
+  printf(" [i] CNG: %zu handles and %zu objects followed, %zu keys extracted\n", handles, objects, keys.size());
   return keys;
 }
 
