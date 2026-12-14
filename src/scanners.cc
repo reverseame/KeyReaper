@@ -26,6 +26,10 @@ void ScannerBuilder::AddRoundKeyScan() {
   do_round_key_scan_ = true;
 }
 
+void ScannerBuilder::AddCNGScan() {
+  do_cng_scan_ = true;
+}
+
 ScannerVector ScannerBuilder::GetScanners() {
 
   unique_ptr<vector<unique_ptr<ScanStrategy>>> strategies = make_unique<vector<unique_ptr<ScanStrategy>>>();
@@ -38,6 +42,10 @@ ScannerVector ScannerBuilder::GetScanners() {
   if (do_crapi_structure_scan_) {
     CryptoAPIScan s = CryptoAPIScan();
     strategies->push_back(make_unique<CryptoAPIScan>(s));
+  }
+
+  if (do_cng_scan_) {
+    strategies->push_back(make_unique<CNGScan>());
   }
 
   return ScannerVector(move(strategies));

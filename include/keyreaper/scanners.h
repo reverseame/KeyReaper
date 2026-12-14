@@ -45,6 +45,14 @@ class CryptoAPIScan : public ScanStrategy {
   static HMODULE dssenh_base_address;
 };
 
+class CNGScan : public ScanStrategy {
+ public:
+  CNGScan() = default;
+  std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Scan(unsigned char* input_buffer, process_manipulation::HeapSegment heap_info, process_manipulation::ProcessCapturer& capturer) const override;
+
+  std::string GetName() const override { return "CNG Key Scanner"; };
+};
+
 class RoundKeyScan : public ScanStrategy {
  public:
   RoundKeyScan() = default;
@@ -78,12 +86,14 @@ class ScannerBuilder {
 
   void AddCryptoAPIScan();
   void AddRoundKeyScan();
+  void AddCNGScan();
 
   ScannerVector GetScanners();
 
  private:
   bool do_crapi_structure_scan_ = false;
   bool do_round_key_scan_ = false;
+  bool do_cng_scan_ = false;
 };
 
 } // namespace key_scanner

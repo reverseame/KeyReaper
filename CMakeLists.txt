@@ -90,6 +90,7 @@ add_executable(${EXECUTABLE_NAME}
     ${SOURCE_BASE_DIR}/key.cc
     ${SOURCE_BASE_DIR}/interrogate/aes.cc
     ${SOURCE_BASE_DIR}/scanners.cc
+    ${SOURCE_BASE_DIR}/cng_scanner.cc
     ${SOURCE_BASE_DIR}/key_scanner.cc
     ${SOURCE_BASE_DIR}/injection/custom_ipc.cc
     ${SOURCE_BASE_DIR}/injection/injector.cc

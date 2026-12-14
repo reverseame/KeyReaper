@@ -265,6 +265,33 @@ nlohmann::json CryptoAPIKey::GetKeyAsJSON() const {
   return json_data;
 }
 
+nlohmann::json CNGKey::GetKeyAsJSON() const {
+  auto hex = [](const vector<unsigned char>& bytes) {
+    string s;
+    for (BYTE b : bytes) s.append(format("{:02X}", b));
+    return s;
+  };
+  auto tag = [](DWORD t) {
+    // Tags are DWORDs such as 'MSSK': print them most significant byte first.
+    return string{ static_cast<char>(t >> 24), static_cast<char>(t >> 16), static_cast<char>(t >> 8), static_cast<char>(t) };
+  };
+  nlohmann::json components;
+  for (const auto& [name, value] : components_) components[name] = hex(value);
+
+  nlohmann::json json_data;
+  json_data[GetKeyAsString()] = {
+    {"api", "cng"},
+    {"algorithm", GetAlgorithm()},
+    {"size", GetSize()},
+    {"handle", format("0x{:0{}X}", handle_, sizeof(void*) * 2)},
+    {"object_tag", tag(object_tag_)},
+    {"object_type", format("0x{:X}", object_type_)},
+    {"validated", validated_},
+    {"components", components}
+  };
+  return json_data;
+}
+
 bool CryptoAPIKey::operator==(const CryptoAPIKey &other) const {
   return other.GetOriginalHandle() == GetOriginalHandle();
 }

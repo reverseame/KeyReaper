@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <memory>
 #include <vector>
+#include <map>
 #include <optional>
 #include <windows.h>
 #include <wincrypt.h>
@@ -66,7 +67,8 @@ struct CRAPI_PLAINTEXTKEYBLOB {
 };
 
 size_t const kError = 0;
-enum class CipherAlgorithm { kError, kUnknown, kAES, kRSA, kRC2, kRC4, kDES, k3DES, kSalsa20 };
+enum class CipherAlgorithm { kError, kUnknown, kAES, kRSA, kRC2, kRC4, kDES, k3DES, kSalsa20,
+                             kDESX, k3DES112, kXTSAES, kChaCha20Poly1305, kDH, kDSA, kECDSA, kECDH, kSecret };
 
 const std::unordered_map<CipherAlgorithm, std::string> cipher_to_string = {
   { CipherAlgorithm::kError, "Error" },
@@ -77,7 +79,16 @@ const std::unordered_map<CipherAlgorithm, std::string> cipher_to_string = {
   { CipherAlgorithm::kRC4, "RC4" },
   { CipherAlgorithm::kDES, "DES" },
   { CipherAlgorithm::k3DES, "3DES" },
-  { CipherAlgorithm::kRSA, "RSA" },
+  { CipherAlgorithm::kSalsa20, "Salsa20" },
+  { CipherAlgorithm::kDESX, "DESX" },
+  { CipherAlgorithm::k3DES112, "3DES_112" },
+  { CipherAlgorithm::kXTSAES, "XTS-AES" },
+  { CipherAlgorithm::kChaCha20Poly1305, "CHACHA20_POLY1305" },
+  { CipherAlgorithm::kDH, "DH" },
+  { CipherAlgorithm::kDSA, "DSA" },
+  { CipherAlgorithm::kECDSA, "ECDSA" },
+  { CipherAlgorithm::kECDH, "ECDH" },
+  { CipherAlgorithm::kSecret, "SECRET" },
 };
 
 const WCHAR* GetCipherNameFromAlgID(ALG_ID alg);
@@ -145,6 +156,29 @@ class CryptoAPIKey : public Key {
   ALG_ID alg_id_;
   HCRYPTKEY original_handle_;
   error_handling::ProgramResult ExportAsBinaryGeneric(BYTE blob_type, std::string out_file);
+};
+
+/**
+ * Key recovered from a CNG (BCrypt) key object. `key` holds the primary secret (symmetric key, ECC
+ * private scalar, raw agreed secret, or p || q for RSA); `components` holds named big-endian values
+ * (e.g. "p", "q", "n" for RSA). `validated` is false when the scanner could not check the material.
+ */
+class CNGKey : public Key {
+ public:
+  CNGKey(CipherAlgorithm algorithm, std::vector<unsigned char> key, ULONG_PTR handle, DWORD object_tag,
+         DWORD object_type, std::map<std::string, std::vector<unsigned char>> components = {},
+         bool validated = true)
+      : Key(static_cast<DWORD>(key.size()), algorithm, key.data()), handle_(handle), object_tag_(object_tag),
+        object_type_(object_type), components_(std::move(components)), validated_(validated) {};
+
+  nlohmann::json GetKeyAsJSON() const override;
+
+ private:
+  ULONG_PTR handle_;
+  DWORD object_tag_;
+  DWORD object_type_;
+  std::map<std::string, std::vector<unsigned char>> components_;
+  bool validated_;
 };
 
 class CrAPIKeyWrapper {

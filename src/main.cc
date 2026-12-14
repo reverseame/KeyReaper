@@ -25,7 +25,7 @@ using namespace std;
 namespace fs = std::filesystem;
 
 enum class ActionOptions : int { kPause, kNtPause, kResume, kKill, kDoNothing };
-enum class ScannerOptions : int { kCryptoAPIScan, kAESRoundKeyScan };
+enum class ScannerOptions : int { kCryptoAPIScan, kAESRoundKeyScan, kCNGScan };
 
 std::map<std::string, ActionOptions> actions_map {
   {"resume", ActionOptions::kResume },
@@ -38,6 +38,7 @@ std::map<std::string, ActionOptions> actions_map {
 std::map<std::string, ScannerOptions> scanners_map {
   {"roundkey", ScannerOptions::kAESRoundKeyScan },
   {"crapi", ScannerOptions::kCryptoAPIScan },
+  {"cng", ScannerOptions::kCNGScan },
 };
 
 template <typename EnumClass>
@@ -181,6 +182,7 @@ int main(int argc, char *argv[]) {
     for (auto scanner : scanners) {
       if (scanner == ScannerOptions::kCryptoAPIScan) sb.AddCryptoAPIScan();
       else if (scanner == ScannerOptions::kAESRoundKeyScan) sb.AddRoundKeyScan();
+      else if (scanner == ScannerOptions::kCNGScan) sb.AddCNGScan();
     }
 
     scanner.AddScanners(sb.GetScanners());
