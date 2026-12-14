@@ -1,7 +1,6 @@
 // CNG (BCrypt) key scanner: finds key/secret handles in a heap copy, follows them to the key objects
 // and extracts symmetric keys, RSA primes, ECC private scalars and agreed secrets. Layouts: cng.h.
 #include <windows.h>
-#include <bcrypt.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -13,8 +12,6 @@
 #include "key.h"
 #include "process_capturer.h"
 #include "scanners.h"
-
-#pragma comment(lib, "bcrypt.lib")
 
 using namespace std;
 using ProcessCapturer = process_manipulation::ProcessCapturer;
@@ -137,40 +134,6 @@ vector<BYTE> Multiply(const vector<BYTE>& a, const vector<BYTE>& b) {
   return out;
 }
 
-// Checks two candidate primes by importing (e = 65537, n = p*q, p, q) into CNG and doing an
-// encrypt/decrypt round trip; a wrong pair (or a wrong exponent) fails the round trip.
-bool ValidRsaPrimes(const vector<BYTE>& p, const vector<BYTE>& q, vector<BYTE>& n) {
-  n = Multiply(p, q);
-  const BYTE e[] = { 0x01, 0x00, 0x01 };
-  BCRYPT_RSAKEY_BLOB hdr{ BCRYPT_RSAPRIVATE_MAGIC, static_cast<ULONG>(n.size() * 8), sizeof(e),
-                          static_cast<ULONG>(n.size()), static_cast<ULONG>(p.size()), static_cast<ULONG>(q.size()) };
-  vector<BYTE> blob(reinterpret_cast<BYTE*>(&hdr), reinterpret_cast<BYTE*>(&hdr) + sizeof(hdr));
-  blob.insert(blob.end(), e, e + sizeof(e));
-  blob.insert(blob.end(), n.begin(), n.end());
-  blob.insert(blob.end(), p.begin(), p.end());
-  blob.insert(blob.end(), q.begin(), q.end());
-
-  BCRYPT_ALG_HANDLE alg = nullptr;
-  BCRYPT_KEY_HANDLE key = nullptr;
-  bool ok = false;
-  if (BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_RSA_ALGORITHM, nullptr, 0)) &&
-      BCRYPT_SUCCESS(BCryptImportKeyPair(alg, nullptr, BCRYPT_RSAPRIVATE_BLOB, &key, blob.data(),
-                                         static_cast<ULONG>(blob.size()), BCRYPT_NO_KEY_VALIDATION))) {
-    BYTE msg[32] = "KeyReaper RSA prime check";
-    vector<BYTE> ct(n.size()), back(n.size());
-    ULONG got = 0;
-    if (BCRYPT_SUCCESS(BCryptEncrypt(key, msg, sizeof(msg), nullptr, nullptr, 0, ct.data(),
-                                     static_cast<ULONG>(ct.size()), &got, BCRYPT_PAD_PKCS1)) &&
-        BCRYPT_SUCCESS(BCryptDecrypt(key, ct.data(), got, nullptr, nullptr, 0, back.data(),
-                                     static_cast<ULONG>(back.size()), &got, BCRYPT_PAD_PKCS1)))
-      ok = got == sizeof(msg) && memcmp(back.data(), msg, sizeof(msg)) == 0;
-  }
-  if (key) BCryptDestroyKey(key);
-  if (alg) BCryptCloseAlgorithmProvider(alg, 0);
-  SecureZeroMemory(blob.data(), blob.size());
-  return ok;
-}
-
 CipherAlgorithm SymmetricAlgorithm(DWORD alg) {
   switch (alg) {
     case 1: return CipherAlgorithm::kRC4;
@@ -214,16 +177,22 @@ void ExtractSymmetric(ULONG_PTR handle, const vector<BYTE>& obj, const cng::Obje
 }
 
 void ExtractRsa(ULONG_PTR handle, const map<ULONG_PTR, SymInt>& ints, const cng::ObjectHeader& h, KeySet& keys) {
-  // Primes are the integers of equal length whose product passes the round trip.
+  // SymCrypt keeps the modulus next to the primes, so the primes are the two integers of equal length
+  // whose product is another reachable integer. This is pure arithmetic: the earlier check (import the
+  // pair into CNG and do a round trip) coincided with intermittent crashes of the scanner on Win10 x64.
   vector<const SymInt*> v;
-  for (const auto& [va, i] : ints) v.push_back(&i);
+  set<vector<BYTE>> values;
+  for (const auto& [va, i] : ints) {
+    v.push_back(&i);
+    values.insert(i.be);
+  }
   for (size_t a = 0; a < v.size(); a++) {
     for (size_t b = a + 1; b < v.size(); b++) {
       const auto& p = v[a]->be;
       const auto& q = v[b]->be;
       if (p.size() < 32 || p.size() != q.size()) continue;
-      vector<BYTE> n;
-      if (!ValidRsaPrimes(p, q, n)) continue;
+      vector<BYTE> n = Multiply(p, q);
+      if (!values.count(n)) continue;
       vector<BYTE> pq(p);
       pq.insert(pq.end(), q.begin(), q.end());
       keys.insert(make_shared<CNGKey>(CipherAlgorithm::kRSA, pq, handle, h.tag, h.type,
