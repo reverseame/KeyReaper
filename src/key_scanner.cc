@@ -39,7 +39,7 @@ bool ScannerFacade::IsProcessAlive() const {
   return capturer_.IsProcessAlive();
 }
 
-std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> ScannerFacade::DoScan(bool extended_search_enabled) {
+std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> ScannerFacade::DoScan(HeapEnumeration heap_enumeration) {
   printf(" [i] Starting scan\n");
   if (scanners_.size() == 0) {
     printf(" [x] No scanner selected\n");
@@ -49,7 +49,7 @@ std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunct
   // Capture memory and pass it to the analyzers
 
   vector<HeapSegment> heaps;
-  ProgramResult r = capturer_.EnumerateHeaps(heaps, extended_search_enabled);
+  ProgramResult r = capturer_.EnumerateHeaps(heaps, heap_enumeration);
   cout << r.GetResultInformation() << endl;
   if (!r.IsOk()) {
     cout << GetLastErrorAsString() << endl;
@@ -148,7 +148,7 @@ bool ScannerFacade::StressTest(UINT runs, UINT expected_num_of_keys) {
 
     // Enumerate the heaps
     vector<HeapSegment> heaps;
-    capturer_.EnumerateHeaps(heaps);
+    capturer_.EnumerateHeaps(heaps, HeapEnumeration::kToolhelp);
 
     // Scan the heaps
     for (auto heap : heaps) {
@@ -167,7 +167,7 @@ bool ScannerFacade::StressTest(UINT runs, UINT expected_num_of_keys) {
 
     // Enumerate the heaps
     auto heaps_extended = vector<HeapSegment>();
-    capturer_.EnumerateHeaps(heaps_extended, true);
+    capturer_.EnumerateHeaps(heaps_extended, HeapEnumeration::kExtended);
     
     // Copy the heaps
     auto buffer = vector<BYTE>();
@@ -195,7 +195,7 @@ bool ScannerFacade::StressTest(UINT runs, UINT expected_num_of_keys) {
   }
 
   auto heaps = vector<HeapSegment>();
-  capturer_.EnumerateHeaps(heaps, true);
+  capturer_.EnumerateHeaps(heaps, HeapEnumeration::kExtended);
   for (auto heap : heaps) {
     // HEAP SIZE
     total_heap_size += heap.GetSize();

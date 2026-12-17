@@ -41,6 +41,12 @@ std::map<std::string, ScannerOptions> scanners_map {
   {"cng", ScannerOptions::kCNGScan },
 };
 
+std::map<std::string, HeapEnumeration> heap_map {
+  {"walk", HeapEnumeration::kWalk },
+  {"toolhelp", HeapEnumeration::kToolhelp },
+  {"extended", HeapEnumeration::kExtended },
+};
+
 template <typename EnumClass>
 std::string GetChoices(const std::map<std::string, EnumClass>& options_map, const std::string& description) {
   // Dynamically build the choices string from the map keys
@@ -82,6 +88,8 @@ int main(int argc, char *argv[]) {
     .description(GetChoices<ActionOptions>(actions_map, "Actions"));
   auto scanners_transformer = CLI::Transformer(scanners_map, CLI::ignore_case)
     .description(GetChoices<ScannerOptions>(scanners_map, "Scanners"));
+  auto heap_transformer = CLI::Transformer(heap_map, CLI::ignore_case)
+    .description(GetChoices<HeapEnumeration>(heap_map, "Heap enumeration"));
 
   // INPUT VARIABLES
   ActionOptions action_after{ActionOptions::kDoNothing};
@@ -92,6 +100,7 @@ int main(int argc, char *argv[]) {
   std::vector<unsigned long> excluded_threads;
   bool output_binary_keys = false;
   bool extended_search_enabled = false;
+  HeapEnumeration heap_enumeration{HeapEnumeration::kWalk};
 
   // KEY SCANNING
   CLI::App* scan_subcommand = app.add_subcommand("scan", "Scan for keys in the process. It is possible to add more than one at a time");
@@ -109,8 +118,14 @@ int main(int argc, char *argv[]) {
     ->required()
     ->check(CLI::NonNegativeNumber);
   
-  scan_subcommand->add_flag("-x", extended_search_enabled, "Set this flag to enable improved heap enumeration. Make sure to activate it when working with big heaps (will only work with NT Heaps).")
+  scan_subcommand->add_flag("-x", extended_search_enabled, "Same as --heap extended: finds heap segments by scanning the memory regions for segment headers (NT Heaps only).")
     ->default_val(false);
+
+  scan_subcommand->add_option("--heap", heap_enumeration,
+  "Heap enumeration. walk (default): every segment, large (VirtualAlloc'd) block and Segment Heap structure of every heap, "
+  "including heaps found by their header but absent from the PEB. toolhelp: the Toolhelp heap list and the committed "
+  "regions of the reservation holding each heap's base and first block (the capture of earlier versions).")
+    ->transform(heap_transformer);
 
   scan_subcommand->add_option("--scanners", scanners, "Scanners to extract keys with")
     ->required()
@@ -188,7 +203,7 @@ int main(int argc, char *argv[]) {
     scanner.AddScanners(sb.GetScanners());
 
     printf("Starting key scan\n");
-    auto keys = scanner.DoScan(extended_search_enabled);
+    auto keys = scanner.DoScan(extended_search_enabled ? HeapEnumeration::kExtended : heap_enumeration);
 
     printf("All found keys: \n");
     unsigned int i = 1;

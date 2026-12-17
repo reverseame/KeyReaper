@@ -21,6 +21,7 @@ using Key = key_scanner::Key;
 
 #include <vector>
 #include <algorithm>
+#include <set>
 using namespace std;
 
 #include <iostream>
@@ -814,11 +815,236 @@ ProgramResult ProcessCapturer::SimpleHeapSearch(vector<HeapSegment>& heaps) {
   return func_result;
 }
 
-ProgramResult ProcessCapturer::EnumerateHeaps(vector<HeapSegment>& heaps, bool extended_search) {
+namespace {
+
+// Public-symbol offsets of ntdll (Windows 10 22H2 and Windows 11 24H2 agree on these fields). KeyReaper reads
+// the heaps of its own bitness: the x86 build scans WoW64 processes through their 32-bit PEB.
+#ifdef _WIN64
+constexpr ULONG_PTR kSegSignature = 0x10;     // _HEAP_SEGMENT.SegmentSignature (_SEGMENT_HEAP.Signature too)
+constexpr ULONG_PTR kSegListEntry = 0x18;     // _HEAP_SEGMENT.SegmentListEntry
+constexpr ULONG_PTR kSegHeap = 0x28;          // _HEAP_SEGMENT.Heap
+constexpr ULONG_PTR kSegBase = 0x30;          // _HEAP_SEGMENT.BaseAddress
+constexpr ULONG_PTR kSegLastValid = 0x48;     // _HEAP_SEGMENT.LastValidEntry
+constexpr ULONG_PTR kHeapSignature = 0x98;    // _HEAP.Signature
+constexpr ULONG_PTR kHeapVirtualAllocd = 0x110;  // _HEAP.VirtualAllocdBlocks
+constexpr ULONG_PTR kHeapSegmentList = 0x120;    // _HEAP.SegmentList
+#else
+constexpr ULONG_PTR kSegSignature = 0x08;
+constexpr ULONG_PTR kSegListEntry = 0x10;
+constexpr ULONG_PTR kSegHeap = 0x18;
+constexpr ULONG_PTR kSegBase = 0x1C;
+constexpr ULONG_PTR kSegLastValid = 0x28;
+constexpr ULONG_PTR kHeapSignature = 0x60;
+constexpr ULONG_PTR kHeapVirtualAllocd = 0x9C;
+constexpr ULONG_PTR kHeapSegmentList = 0xA4;
+#endif
+constexpr ULONG kSegmentSignatureValue = 0xFFEEFFEE;
+constexpr ULONG kHeapSignatureValue = 0xEEFFEEFF;
+constexpr ULONG kSegmentHeapSignatureValue = 0xDDEEDDEE;
+constexpr size_t kMaxListEntries = 100000;
+// Captured ranges are copied in pieces of at most kMaxCopy bytes (a 32-bit KeyReaper cannot hold a
+// multi-GiB large block in one buffer); consecutive pieces overlap so that no object is split.
+constexpr SIZE_T kMaxCopy = 64 << 20;
+constexpr SIZE_T kCopyOverlap = 64 << 10;
+
+using Ranges = vector<pair<ULONG_PTR, ULONG_PTR>>;
+
+bool ReadRemote(HANDLE process, ULONG_PTR va, void* out, SIZE_T size) {
+  SIZE_T got = 0;
+  return va && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(va), out, size, &got) && got == size;
+}
+
+template <typename T>
+bool ReadRemote(HANDLE process, ULONG_PTR va, T* out) { return ReadRemote(process, va, out, sizeof(T)); }
+
+bool Readable(const MEMORY_BASIC_INFORMATION& mbi) {
+  return mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && mbi.Protect != 0 &&
+         !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+}
+
+// Committed, private, readable parts of [lo, hi).
+void AddCommitted(HANDLE process, ULONG_PTR lo, ULONG_PTR hi, Ranges& out) {
+  MEMORY_BASIC_INFORMATION mbi;
+  for (ULONG_PTR va = lo; va < hi && VirtualQueryEx(process, reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi));) {
+    ULONG_PTR base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress), end = base + mbi.RegionSize;
+    if (Readable(mbi)) out.emplace_back(max(base, lo), min(end, hi));
+    va = end;
+  }
+}
+
+// Committed, private, readable parts of the VirtualAlloc reservation that contains `va`.
+void AddReservation(HANDLE process, ULONG_PTR va, Ranges& out) {
+  MEMORY_BASIC_INFORMATION mbi;
+  if (!VirtualQueryEx(process, reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi))) return;
+  ULONG_PTR allocation = reinterpret_cast<ULONG_PTR>(mbi.AllocationBase);
+  for (ULONG_PTR cur = allocation;
+       VirtualQueryEx(process, reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) &&
+       reinterpret_cast<ULONG_PTR>(mbi.AllocationBase) == allocation;
+       cur = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress) + mbi.RegionSize) {
+    ULONG_PTR base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress);
+    if (Readable(mbi)) out.emplace_back(base, base + mbi.RegionSize);
+  }
+}
+
+// Flinks of the LIST_ENTRY ring at `head` (the head excluded); stops at the first broken Blink.
+vector<ULONG_PTR> WalkList(HANDLE process, ULONG_PTR head) {
+  vector<ULONG_PTR> out;
+  ULONG_PTR prev = head, cur = 0, back = 0;
+  if (!ReadRemote(process, head, &cur)) return out;
+  while (cur && cur != head && out.size() < kMaxListEntries) {
+    if (!ReadRemote(process, cur + sizeof(ULONG_PTR), &back) || back != prev) {
+      printf(" [!] Heap list at %p: broken link at %p\n", (void*) head, (void*) cur);
+      break;
+    }
+    out.push_back(cur);
+    prev = cur;
+    if (!ReadRemote(process, cur, &cur)) break;
+  }
+  return out;
+}
+
+#ifdef _WIN64
+// _SEGMENT_HEAP (x64): SegContexts[2] at 0x100, 0xc0 bytes each (SegmentMask +0, Heap +0x38, SegmentListHead
+// +0x48); LargeAllocMetadata (_RTL_RB_TREE: Root, Min with the Encoded bit) at 0x48; _HEAP_LARGE_ALLOC_DATA:
+// Left +0, Right +8, VirtualAddress +0x18 (low 16 bits: UnusedBytes).
+void WalkSegmentHeap(HANDLE process, ULONG_PTR heap, Ranges& out, size_t& segments, size_t& large) {
+  for (int i = 0; i < 2; i++) {
+    ULONG_PTR ctx = heap + 0x100 + i * 0xC0, owner = 0, mask = 0;
+    if (!ReadRemote(process, ctx + 0x38, &owner) || owner != heap || !ReadRemote(process, ctx, &mask)) {
+      printf(" [!] Segment heap %p: unexpected SegContexts[%d]\n", (void*) heap, i);
+      continue;
+    }
+    for (ULONG_PTR segment : WalkList(process, ctx + 0x48)) {
+      AddCommitted(process, segment, segment + (~mask + 1), out);
+      segments++;
+    }
+  }
+  ULONG_PTR root = 0, min_node = 0;
+  if (!ReadRemote(process, heap + 0x48, &root) || !ReadRemote(process, heap + 0x50, &min_node) || !root) return;
+  if (min_node & 1) {
+    printf(" [!] Segment heap %p: encoded large-allocation tree not walked\n", (void*) heap);
+    return;
+  }
+  vector<ULONG_PTR> stack{root};
+  set<ULONG_PTR> seen;
+  while (!stack.empty() && seen.size() < kMaxListEntries) {
+    ULONG_PTR node = stack.back(), va = 0, left = 0, right = 0;
+    stack.pop_back();
+    if (!node || !seen.insert(node).second) continue;
+    if (ReadRemote(process, node + 0x18, &va)) {
+      AddReservation(process, va & ~static_cast<ULONG_PTR>(0xFFFF), out);
+      large++;
+    }
+    if (ReadRemote(process, node, &left)) stack.push_back(left);
+    if (ReadRemote(process, node + 8, &right)) stack.push_back(right);
+  }
+}
+#endif
+
+}  // namespace
+
+ProgramResult ProcessCapturer::WalkHeapSearch(vector<HeapSegment>& heaps) {
+  PEB peb;
+  ZeroMemory(&peb, sizeof(peb));
+  auto res = CopyPEB(&peb);
+  if (res.IsErr()) return res;
+
+  // Heaps: PEB.ProcessHeaps, plus every allocation base that starts with a heap header (on Windows 11 24H2
+  // PEB.ProcessHeaps does not list every heap of the process).
+  set<ULONG_PTR> from_peb, all;
+  vector<ULONG_PTR> listed(peb.NumberOfHeaps);
+  if (peb.NumberOfHeaps &&
+      ReadRemote(proc_handle_, reinterpret_cast<ULONG_PTR>(peb.ProcessHeaps), listed.data(), listed.size() * sizeof(ULONG_PTR)))
+    from_peb.insert(listed.begin(), listed.end());
+  all = from_peb;
+  MEMORY_BASIC_INFORMATION mbi;
+  for (ULONG_PTR va = 0; VirtualQueryEx(proc_handle_, reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi));) {
+    ULONG_PTR base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress), next = base + mbi.RegionSize;
+    ULONG sig = 0, heap_sig = 0;
+    ULONG_PTR owner = 0;
+    if (base == reinterpret_cast<ULONG_PTR>(mbi.AllocationBase) && Readable(mbi) &&
+        ReadRemote(proc_handle_, base + kSegSignature, &sig) &&
+        (sig == kSegmentHeapSignatureValue ||
+         (sig == kSegmentSignatureValue && ReadRemote(proc_handle_, base + kSegHeap, &owner) && owner == base &&
+          ReadRemote(proc_handle_, base + kHeapSignature, &heap_sig) && heap_sig == kHeapSignatureValue)))
+      all.insert(base);
+    if (next <= va) break;
+    va = next;
+  }
+
+  Ranges ranges;
+  size_t nt = 0, segment_heaps = 0, segments = 0, large = 0;
+  for (ULONG_PTR heap : all) {
+    ULONG sig = 0;
+    if (!VirtualQueryEx(proc_handle_, reinterpret_cast<LPCVOID>(heap), &mbi, sizeof(mbi)) || mbi.Type != MEM_PRIVATE ||
+        !ReadRemote(proc_handle_, heap + kSegSignature, &sig))
+      continue;  // heaps in mapped sections (CSR port heap) are not read, as in the other modes
+    if (sig == kSegmentHeapSignatureValue) {
+      segment_heaps++;
+      AddReservation(proc_handle_, heap, ranges);
+#ifdef _WIN64
+      WalkSegmentHeap(proc_handle_, heap, ranges, segments, large);
+#else
+      printf(" [!] Segment heap %p: 32-bit layout not walked, header reservation only\n", (void*) heap);
+#endif
+      continue;
+    }
+    ULONG heap_sig = 0;
+    if (sig != kSegmentSignatureValue || !ReadRemote(proc_handle_, heap + kHeapSignature, &heap_sig) ||
+        heap_sig != kHeapSignatureValue) {
+      printf(" [!] %p is not a heap (signature %08lX)\n", (void*) heap, sig);
+      continue;
+    }
+    nt++;
+    size_t before = ranges.size();
+    for (ULONG_PTR entry : WalkList(proc_handle_, heap + kHeapSegmentList)) {
+      ULONG_PTR segment = entry - kSegListEntry, owner = 0, base = 0, last = 0;
+      ULONG seg_sig = 0;
+      if (!ReadRemote(proc_handle_, segment + kSegSignature, &seg_sig) || seg_sig != kSegmentSignatureValue ||
+          !ReadRemote(proc_handle_, segment + kSegHeap, &owner) || owner != heap ||
+          !ReadRemote(proc_handle_, segment + kSegBase, &base) || !ReadRemote(proc_handle_, segment + kSegLastValid, &last)) {
+        printf(" [!] Heap %p: bad segment at %p\n", (void*) heap, (void*) segment);
+        continue;
+      }
+      AddCommitted(proc_handle_, base, last, ranges);
+      segments++;
+    }
+    if (ranges.size() == before) AddReservation(proc_handle_, heap, ranges);  // segment list unreadable
+    for (ULONG_PTR entry : WalkList(proc_handle_, heap + kHeapVirtualAllocd)) {
+      AddReservation(proc_handle_, entry, ranges);  // the entry lies inside its block's reservation
+      large++;
+    }
+  }
+
+  // Merge, then cut into copy pieces.
+  sort(ranges.begin(), ranges.end());
+  Ranges merged;
+  for (auto& r : ranges) {
+    if (!merged.empty() && r.first <= merged.back().second) merged.back().second = max(merged.back().second, r.second);
+    else merged.push_back(r);
+  }
+  for (auto [lo, hi] : merged) {
+    while (true) {
+      SIZE_T n = min<SIZE_T>(hi - lo, kMaxCopy);
+      heaps.push_back(HeapSegment(lo, n));
+      if (lo + n >= hi) break;
+      lo += n - kCopyOverlap;
+    }
+  }
+  printf("[i] Heap walk: %zu heaps (%zu in the PEB), %zu NT heaps, %zu segment heaps, %zu segments, %zu large blocks, %zu ranges\n",
+         all.size(), from_peb.size(), nt, segment_heaps, segments, large, merged.size());
+  if (heaps.empty()) return ErrorResult("No heap found");
+  return OkResult("Heaps enumerated successfully");
+}
+
+ProgramResult ProcessCapturer::EnumerateHeaps(vector<HeapSegment>& heaps, HeapEnumeration mode) {
   printf("Getting heaps\n");
 
-  if (extended_search) return ExtendedHeapSearch(heaps); // v2  ==  Reads the memory regions and searches for heap structures
-  else return SimpleHeapSearch(heaps); // v1  ==  Enumerates the heaps with a HEAP snapshot (CreateToolhelp32Snapshot)
+  switch (mode) {
+    case HeapEnumeration::kExtended: return ExtendedHeapSearch(heaps);  // memory regions with a heap segment header
+    case HeapEnumeration::kToolhelp: return SimpleHeapSearch(heaps);    // Toolhelp heap snapshot (CreateToolhelp32Snapshot)
+    default: return WalkHeapSearch(heaps);                              // heap structures
+  }
 }
 
 ProgramResult ProcessCapturer::CopyHeapData(HeapSegment heap_to_copy, vector<BYTE>* buffer) { 

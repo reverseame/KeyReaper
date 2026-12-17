@@ -62,6 +62,13 @@ class HeapSegment {
   SIZE_T size_;
 };
 
+// How the heaps of the target are enumerated (scan --heap).
+enum class HeapEnumeration {
+  kWalk,      // heap structures: every segment, large block and Segment Heap structure of each heap
+  kToolhelp,  // Toolhelp heap list; the committed regions of the reservations holding each heap's base and first block
+  kExtended,  // memory scan for heap segment headers (-x)
+};
+
 class ProcessCapturer {
  public:
   // Constructors
@@ -161,7 +168,7 @@ class ProcessCapturer {
   error_handling::ProgramResult GetMemoryChunk(LPCVOID start, SIZE_T size, BYTE* buffer, SIZE_T* bytes_read);
   void WriteBufferToFile(unsigned char* buffer, SIZE_T size, std::string file_name);
 
-  error_handling::ProgramResult EnumerateHeaps(std::vector<HeapSegment>& heaps, bool extended_search = false);
+  error_handling::ProgramResult EnumerateHeaps(std::vector<HeapSegment>& heaps, HeapEnumeration mode = HeapEnumeration::kWalk);
 
   /**
    * From the information about the heap, copies the whole heap to a buffer.
@@ -265,6 +272,13 @@ class ProcessCapturer {
    */
   error_handling::ProgramResult ExtendedHeapSearch(std::vector<HeapSegment>& heaps);
   error_handling::ProgramResult SimpleHeapSearch(std::vector<HeapSegment>& heaps);
+  /**
+   * Walks the heap structures of the target (same bitness as KeyReaper): the heaps in PEB.ProcessHeaps
+   * plus every allocation base holding a heap header; for each NT heap, every segment of _HEAP.SegmentList
+   * and every block of _HEAP.VirtualAllocdBlocks; for each Segment Heap, its header reservation, page
+   * segments and large allocations.
+   */
+  error_handling::ProgramResult WalkHeapSearch(std::vector<HeapSegment>& heaps);
 
   HANDLE proc_handle_;
   pNtQueryInformationProcess fnNtQueryInformationProcess_;
