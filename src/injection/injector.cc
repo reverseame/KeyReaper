@@ -74,7 +74,8 @@ ProgramResult InjectDLLOnProcess(DWORD pid, wstring w_dll_path) {
       } else result = ErrorResult("[INJ] Could not write into the remote buffer");
     } else result = ErrorResult("[INJ] Failed to allocate memory in the remote process");
 
-    if (!IsDLLLoadedOnProcess(pid, w_dll_path, process)) result = ErrorResult("The DLL was not found in the remote process after injection attempt");
+    // Keep the timeout message: the caller uses it to recognise a frozen target.
+    if (result.IsOk() && !IsDLLLoadedOnProcess(pid, w_dll_path, process)) result = ErrorResult("The DLL was not found in the remote process after injection attempt");
   } else result = OkResult("The DLL was already loaded on the process");
 
   CloseHandle(process);

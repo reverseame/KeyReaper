@@ -226,24 +226,29 @@ bool HeapSegment::RebaseAddress(ULONG_PTR* pointer, ULONG_PTR new_base_address) 
   }
 }
 
+// Rights of the handle kept for the whole scan: memory map, PEB and memory reads. Pausing, killing and
+// injecting open their own handles with the rights they need.
+constexpr DWORD kCaptureAccess = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+
 ProcessCapturer::ProcessCapturer(unsigned int pid) 
     : pid_(pid), suspended_(false), is_privileged_(false), is_controller_dll_injected_(false), 
-    is_mailslot_server_started_(false), mailslot_thread_handle_(NULL), is_controller_server_running_(false),
-    injection_client_(pid), proc_handle_(NULL) {
+    injection_failed_(false), is_mailslot_server_started_(false), mailslot_thread_handle_(NULL),
+    is_controller_server_running_(false), injection_client_(pid), proc_handle_(NULL) {
+
+  // SeDebugPrivilege first: with it enabled, OpenProcess does not check the target's DACL, so a target that
+  // denies access to its own process object (self-protecting malware) can still be opened.
+  ProgramResult pr = ObtainSeDebug();
+  if (pr.IsOk()) printf(" [i] Running privileged (SE_DEBUG token)\n");
+  else printf(" [i] Running without privileges (could not obtain SE_DEBUG token)\n");
 
   if (!IsProcessAlive()) return;
   
-  HANDLE proc = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+  HANDLE proc = OpenProcess(kCaptureAccess, FALSE, pid);
   if (proc == NULL) {
     printf("[x] Could not open general handle to process\n");
     exit(1);
   
   } else proc_handle_ = proc;
-
-  ProgramResult pr = ObtainSeDebug();
-  // std::cout << " [i] " << pr.GetResultInformation() << std::endl;
-  if (pr.IsOk()) printf(" [i] Running privileged (SE_DEBUG token)\n");
-  else printf(" [i] Running without privileges (could not obtain SE_DEBUG token)\n");
 
   // DYNAMIC FUNCTIONS
   HMODULE hNtDll = GetModuleHandleA("ntdll.dll");
@@ -356,12 +361,15 @@ error_handling::ProgramResult ProcessCapturer::PauseProcessNt(bool force_pause) 
     }
   }
 
+  HANDLE process = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, pid_);
+  if (process == NULL) return ErrorResult("Could not open the process to pause it");
   ProgramResult func_result = OkResult("Successfully paused the process");
-  NTSTATUS pause_result = fNtPauseProcess(proc_handle_);
+  NTSTATUS pause_result = fNtPauseProcess(process);
   if (pause_result < 0) {
     printf("ERROR: %u", pause_result);
     func_result = ErrorResult("Could not pause process using NT");
   }
+  CloseHandle(process);
 
   return func_result;
 }
@@ -401,14 +409,16 @@ ProgramResult ProcessCapturer::KillProcess(UINT exit_code) {
     func_result = ErrorResult(PROC_NOT_ALIVE_ERR_MSG);
 
   } else {
-    if (proc_handle_ == NULL) {
+    HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, pid_);
+    if (process == NULL) {
       func_result = ErrorResult(PROC_OPEN_ERR_MSG);
 
     } else {
-      bool success = TerminateProcess(proc_handle_, exit_code);
+      bool success = TerminateProcess(process, exit_code);
       if (!success) {
         func_result = ErrorResult("Could not terminate the process");
       }
+      CloseHandle(process);
     }
 
     suspended_ = false;
@@ -509,16 +519,15 @@ error_handling::ProgramResult ProcessCapturer::InitializeExports() {
 bool ProcessCapturer::IsProcessAlive() const {
   bool is_alive = false;
 
-  HANDLE process_handle = OpenProcess(PROCESS_QUERY_INFORMATION , FALSE, pid_);
+  HANDLE process_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid_);
   if (process_handle != NULL) {
     DWORD exit_code;
     bool result = GetExitCodeProcess(process_handle, &exit_code);
     if (result != 0 && exit_code == STILL_ACTIVE) {
       is_alive = true;
     }
+    CloseHandle(process_handle);
   }
-
-  CloseHandle(process_handle);
   return is_alive;
 }
 
@@ -644,9 +653,15 @@ ProgramResult ProcessCapturer::InjectDLLOnProcess(wstring dll_full_path) {
 ProgramResult ProcessCapturer::InjectControllerOnProcess() {
   if (is_controller_dll_injected_)
     return OkResult("Server was already injected");
+  // In a frozen target (job object frozen) the injected thread never runs and every attempt waits for the
+  // injector's 15 s timeout: after one timeout, do not inject again. Other failures are retried as before
+  // (each attempt allocates in the target, so retrying keeps the target's memory as earlier versions left it).
+  if (injection_failed_)
+    return ErrorResult("[INJ] Injected thread timed out before on this process (frozen?), not retried");
 
   auto res = injection::InjectDLLOnProcess(pid_, Config::Instance().GetKeyExtractorDLLPath());
   if (res.IsOk()) is_controller_dll_injected_ = true;
+  else if (res.GetResultInformation().find("did not finish") != std::string::npos) injection_failed_ = true;
   return res;
 }
 
@@ -784,8 +799,11 @@ ProgramResult ProcessCapturer::SimpleHeapSearch(vector<HeapSegment>& heaps) {
   hl.dwSize = sizeof(HEAPLIST32);
 
   if ( hHeapSnap == INVALID_HANDLE_VALUE ) {
-    printf ("CreateToolhelp32Snapshot failed (%d)\n", GetLastError());
-    return ErrorResult("Could not open handle to snapshot");
+    // The Toolhelp heap list comes from RtlQueryProcessDebugInformation, which runs a thread inside the
+    // target to read its heaps. In a frozen job that thread cannot run and the snapshot fails (error 23).
+    // The heap walk reads the heap structures from outside the target and works on frozen processes.
+    printf ("CreateToolhelp32Snapshot failed (%d), falling back to the heap walk\n", GetLastError());
+    return WalkHeapSearch(heaps);
   }
 
   ProgramResult func_result = OkResult("Heap enumerated successfully");

@@ -289,6 +289,7 @@ class ProcessCapturer {
   int suspended_;
   bool is_privileged_;
   bool is_controller_dll_injected_; //  to keep track of the injection status (injected or not)
+  bool injection_failed_; // the injected thread timed out (frozen target): do not inject again
   bool is_controller_server_running_; // to keep track of the controller server status
   bool is_mailslot_server_started_;
   HANDLE mailslot_thread_handle_;
