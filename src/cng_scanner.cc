@@ -32,7 +32,9 @@ using KeySet = unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHash
 // Reads remote memory, from the heap copy when the range lies inside it.
 vector<BYTE> Read(ULONG_PTR va, size_t size, const unsigned char* heap, const HeapSegment& info,
                   ProcessCapturer& capturer) {
-  if (va >= info.GetBaseAddress() && va + size <= info.GetBaseAddress() + info.GetSize()) {
+  // Written without va + size: followed "pointers" are arbitrary data, and near the top of the address
+  // space (0xFFFFFxxx in a 32-bit target) the sum wraps around and passed the check, reading past the copy.
+  if (va >= info.GetBaseAddress() && size <= info.GetSize() && va - info.GetBaseAddress() <= info.GetSize() - size) {
     const unsigned char* p = heap + (va - info.GetBaseAddress());
     return vector<BYTE>(p, p + size);
   }
