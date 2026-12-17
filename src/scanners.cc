@@ -255,45 +255,54 @@ void ExtractRemoteKey(HCRYPTKEY key_handle, DWORD blob_type, cryptoapi::CryptoAP
     (void*) key_handle, res.GetResultInformation().c_str());
 }
 
+// Largest symmetric key rsaenh holds (RC2/RC4 allow up to 2048-bit keys); larger sizes come from structures
+// that are not (or no longer) key objects.
+constexpr uint32_t kMaxSymmetricKeyBytes = 256;
+
+// `size` bytes at the remote address `va`: in the heap copy when the whole range lies inside it, otherwise read
+// from the process into `copy`. nullptr when the range cannot be read in full. Nothing is dereferenced before
+// this check: after CryptDestroyKey/CryptReleaseContext the handle may point to freed or reused memory.
+const BYTE* FetchRemote(ULONG_PTR va, size_t size, const unsigned char* input_buffer, const HeapSegment& heap_info,
+                        ProcessCapturer& capturer, vector<BYTE>& copy) {
+  const ULONG_PTR base = heap_info.GetBaseAddress();
+  const size_t heap_size = heap_info.GetSize();
+  if (size == 0) return nullptr;
+  if (va >= base && va - base <= heap_size && size <= heap_size - (va - base)) return input_buffer + (va - base);
+  copy.assign(size, 0);
+  SIZE_T got = 0;
+  auto res = capturer.GetMemoryChunk(reinterpret_cast<LPCVOID>(va), size, copy.data(), &got);
+  if (res.IsErr() || got != size) return nullptr;
+  return copy.data();
+}
+
 unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> ExtractKeys(unordered_set<HCRYPTKEY>& key_handles, unsigned char* input_buffer, HeapSegment heap_info, ProcessCapturer& capturer, cryptoapi::CryptoAPIProvider provider) {
   auto found_keys = unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction>();
+  ULONG_PTR magic_constant;
+  if (provider == cryptoapi::kDssEnh) magic_constant = DSSENH_CONSTANT;
+  else if (provider == cryptoapi::kRsaEnh) magic_constant = RSAENH_CONSTANT;
+  else {
+    printf(" [x] Invalid provider, aborting\n");
+    return found_keys;
+  }
+
   for (auto key_handle : key_handles) {
-    // printf(" HANDLE: %p\n", (void*) key_handle);
-    auto address = key_handle;
-    heap_info.RebaseAddress(&address, (ULONG_PTR) input_buffer);
+    vector<BYTE> handle_copy, struct_copy, data_copy, key_copy;
 
-    // XOR with the magic constant
-    SIZE_T data_read = 0;
-    auto buffer = vector<BYTE>();
-    auto raw_key = vector<BYTE>();
-
-    cryptoapi::HCRYPTKEY* h_crypt_key = reinterpret_cast<cryptoapi::HCRYPTKEY*>(address);
-
-    ULONG_PTR magic_constant;
-    if (provider == cryptoapi::kDssEnh) magic_constant = DSSENH_CONSTANT;
-    else if (provider == cryptoapi::kRsaEnh) magic_constant = RSAENH_CONSTANT;
-    else {
-      printf(" [x] Invalid provider, aborting\n");
-      return found_keys;
+    // The handle structure: the function-pointer pattern matched, but the XOR-ed pointer after it may lie
+    // past the end of the heap copy.
+    auto h_crypt_key = reinterpret_cast<const cryptoapi::HCRYPTKEY*>(
+        FetchRemote(key_handle, sizeof(cryptoapi::HCRYPTKEY), input_buffer, heap_info, capturer, handle_copy));
+    if (!h_crypt_key) {
+      printf(" [x] HCRYPTKEY 0x%p: handle structure not readable, skipped\n", (void*) key_handle);
+      continue;
     }
 
     ULONG_PTR unk_struct = (ULONG_PTR) (h_crypt_key->magic) ^ magic_constant; // virtual address
-    cryptoapi::unk_struct* unkown_struct_ptr = NULL;
-
-    if (!heap_info.RebaseAddress(&unk_struct, (ULONG_PTR) input_buffer)) {
-      printf(" Magic struct address [0x%p] is outside of the heap dump, trying a manual copy\n", (void*) unk_struct);
-      buffer.resize(sizeof(cryptoapi::unk_struct), 0);
-
-      error_handling::ProgramResult res = capturer.GetMemoryChunk((BYTE*) unk_struct, sizeof(cryptoapi::unk_struct), buffer.data(), &data_read);
-      if (res.IsOk() && data_read == sizeof(cryptoapi::unk_struct)) {
-        unkown_struct_ptr = (cryptoapi::unk_struct*) buffer.data();
-      
-      } else {
-        cerr << " [x] Error while copying the data: " << res.GetResultInformation() << endl;
-        continue;
-      }
-    } else {
-      unkown_struct_ptr = (cryptoapi::unk_struct*) unk_struct;
+    auto unkown_struct_ptr = reinterpret_cast<const cryptoapi::unk_struct*>(
+        FetchRemote(unk_struct, sizeof(cryptoapi::unk_struct), input_buffer, heap_info, capturer, struct_copy));
+    if (!unkown_struct_ptr) {
+      printf(" [x] HCRYPTKEY 0x%p: key structure 0x%p not readable, skipped\n", (void*) key_handle, (void*) unk_struct);
+      continue;
     }
 
     // DSSENH
@@ -304,49 +313,39 @@ unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Extra
     // RSAENH
     } else if (provider == cryptoapi::CryptoAPIProvider::kRsaEnh) {
       ULONG_PTR ptr = (ULONG_PTR) unkown_struct_ptr->key_data;
-  
-      cryptoapi::RSAENH_CRYPTKEY* key_data_struct = NULL;
-      if (!heap_info.RebaseAddress(&ptr, (ULONG_PTR) input_buffer)) {
-        printf(" Key data [0x%p] is out of this heap, trying a manual copy\n", unkown_struct_ptr->key_data);
-        buffer.resize(sizeof(cryptoapi::RSAENH_CRYPTKEY), 0);
-  
-        error_handling::ProgramResult res = capturer.GetMemoryChunk((BYTE*) ptr, sizeof(cryptoapi::RSAENH_CRYPTKEY), buffer.data(), &data_read);
-        if (res.IsOk() && data_read == sizeof(cryptoapi::RSAENH_CRYPTKEY)) {
-          key_data_struct = (cryptoapi::RSAENH_CRYPTKEY*) buffer.data();
-        } else {
-          cerr << " [x] Error while copying the data: " << res.GetResultInformation() << endl;
-          continue;
-        }
-  
-      } else {
-        key_data_struct = (cryptoapi::RSAENH_CRYPTKEY*) ptr;
+      auto key_data_struct = reinterpret_cast<const cryptoapi::RSAENH_CRYPTKEY*>(
+          FetchRemote(ptr, sizeof(cryptoapi::RSAENH_CRYPTKEY), input_buffer, heap_info, capturer, data_copy));
+      if (!key_data_struct) {
+        printf(" [x] HCRYPTKEY 0x%p: key data 0x%p not readable, skipped\n", (void*) key_handle, (void*) ptr);
+        continue;
       }
-  
+
       DWORD alg = key_data_struct->alg;
+      if (alg >> 16) {  // ALG_IDs are 16-bit values; a pointer here means a freed or reused structure
+        printf(" [x] HCRYPTKEY 0x%p: ALG_ID 0x%lX is not valid, skipped\n", (void*) key_handle, (unsigned long) alg);
+        continue;
+      }
       if ( alg == CALG_RSA_KEYX || alg == CALG_RSA_SIGN ) { // If asymmetric
         ExtractRemoteKey(key_handle, PRIVATEKEYBLOB, provider, found_keys, capturer);
         ExtractRemoteKey(key_handle, PUBLICKEYBLOB, provider, found_keys, capturer);
   
       } else { // symmetric algorithms
-        ptr = (ULONG_PTR) key_data_struct->key_bytes;
-  
-        if (!heap_info.RebaseAddress(&ptr, (ULONG_PTR) input_buffer)) {
-          printf(" Key [0x%p] is out of this heap, trying a manual copy\n", (void*) ptr);
-          raw_key.resize(key_data_struct->key_size, '\0');
-    
-          error_handling::ProgramResult res = capturer.GetMemoryChunk((BYTE*) key_data_struct->key_bytes, key_data_struct->key_size, raw_key.data(), &data_read);
-          if (res.IsOk() && data_read == key_data_struct->key_size) {
-            ptr = (ULONG_PTR) raw_key.data();
-          } else {
-            cerr << " [x] Error while copying the data: " << res.GetResultInformation() << endl;
-            continue;
-          }
+        uint32_t key_size = key_data_struct->key_size;
+        if (key_size == 0 || key_size > kMaxSymmetricKeyBytes) {
+          printf(" [x] HCRYPTKEY 0x%p: key size %u is not valid, skipped\n", (void*) key_handle, key_size);
+          continue;
         }
-  
-        // ProcessCapturer::PrintMemory((unsigned char*) ptr, 16, (ULONG_PTR) key_data_struct->key_bytes);
+        auto key_bytes = FetchRemote((ULONG_PTR) key_data_struct->key_bytes, key_size, input_buffer, heap_info, capturer,
+                                     key_copy);
+        if (!key_bytes) {
+          printf(" [x] HCRYPTKEY 0x%p: key bytes 0x%p not readable, skipped\n", (void*) key_handle,
+                 key_data_struct->key_bytes);
+          continue;
+        }
+        cryptoapi::RSAENH_CRYPTKEY key_data = *key_data_struct;
         found_keys.insert(
           make_shared<CryptoAPIKey>(
-            CryptoAPIKey(key_data_struct, (unsigned char*) ptr, key_handle)
+            CryptoAPIKey(&key_data, const_cast<unsigned char*>(key_bytes), key_handle)
           )
         );
       }
