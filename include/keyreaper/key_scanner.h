@@ -12,6 +12,33 @@
 
 namespace key_scanner {
 
+/** Milliseconds on the performance counter (for differences only). */
+inline double NowMs() {
+  static const double ticks_per_ms = [] {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return static_cast<double>(f.QuadPart) / 1000.0;
+  }();
+  LARGE_INTEGER c;
+  QueryPerformanceCounter(&c);
+  return static_cast<double>(c.QuadPart) / ticks_per_ms;
+}
+
+/** Per-stage cost of the last DoScan (scan --timing). */
+struct ScanStats {
+  double enumerate_ms = 0;       // heap walk (or region enumeration, --scope private)
+  double copy_ms = 0;            // copying the ranges out of the process (or dump)
+  double scan_ms = 0;            // whole DoScan
+  size_t ranges = 0;             // ranges copied
+  ULONGLONG bytes_copied = 0;
+  struct Scanner {
+    std::string id;
+    double ms;                   // summed over the ranges
+    size_t keys_added;           // keys this scanner added to the set (duplicates of earlier scanners not counted)
+  };
+  std::vector<Scanner> scanners;
+};
+
 enum class OnDestroyAction {
   kKillProcess,
   kPauseProcess,
@@ -57,6 +84,11 @@ class ScannerFacade {
 
   bool StressTest(UINT runs, UINT expected_num_of_keys);
 
+  const ScanStats& GetScanStats() const { return stats_; }
+  /** Reads by the scanners outside the copied ranges: count and bytes. */
+  size_t GetRemoteReads() const { return capturer_.GetRemoteReads(); }
+  ULONGLONG GetRemoteReadBytes() const { return capturer_.GetRemoteReadBytes(); }
+
  private:
   void AddKeys(std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> keys);
 
@@ -65,6 +97,7 @@ class ScannerFacade {
   std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> keys_;
   OnDestroyAction on_destroy_;
   DWORD pid_;
+  ScanStats stats_;
 };
 
 } // namespace key_scanner

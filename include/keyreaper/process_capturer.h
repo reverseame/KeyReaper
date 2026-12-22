@@ -186,6 +186,9 @@ class ProcessCapturer {
    * @param bytes_read Output variable, will hold the number of bytes read 
    */
   error_handling::ProgramResult GetMemoryChunk(LPCVOID start, SIZE_T size, BYTE* buffer, SIZE_T* bytes_read);
+  /** GetMemoryChunk calls so far and the bytes they asked for (the scanners' reads outside the copied ranges). */
+  size_t GetRemoteReads() const { return remote_reads_; }
+  ULONGLONG GetRemoteReadBytes() const { return remote_read_bytes_; }
   void WriteBufferToFile(unsigned char* buffer, SIZE_T size, std::string file_name);
 
   error_handling::ProgramResult EnumerateHeaps(std::vector<HeapSegment>& heaps, HeapEnumeration mode = HeapEnumeration::kWalk);
@@ -315,6 +318,8 @@ class ProcessCapturer {
   HANDLE mailslot_thread_handle_;
   HANDLE controller_server_handle_;
   std::unique_ptr<MinidumpReader> dump_;  // offline mode
+  size_t remote_reads_ = 0;
+  ULONGLONG remote_read_bytes_ = 0;
 };
 
 } // namespace process_manipulation

@@ -567,6 +567,8 @@ bool ProcessCapturer::IsProcessAlive() const {
 }
 
 ProgramResult ProcessCapturer::GetMemoryChunk(LPCVOID start, SIZE_T size, BYTE* buffer, SIZE_T* bytes_read) {
+  remote_reads_++;
+  remote_read_bytes_ += size;
   if (dump_) {
     if (size == 0) return ErrorResult("Empty copy requested");
     bool ok = dump_->Read(reinterpret_cast<ULONG_PTR>(start), buffer, size);

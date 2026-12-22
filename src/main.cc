@@ -79,6 +79,7 @@ bool LoadConfig() {
 }
 
 int main(int argc, char *argv[]) {
+  const double main_start = NowMs();
   CLI::App app("@PROGRAM_NAME@: cryptographic key recovery for live processes");
 
   app.set_version_flag("-v,--version", "@PROGRAM_NAME@ version @PROJECT_VERSION@");
@@ -101,6 +102,7 @@ int main(int argc, char *argv[]) {
   bool output_binary_keys = false;
   bool extended_search_enabled = false;
   string dump_path = "";
+  bool timing = false;
   HeapEnumeration heap_enumeration{HeapEnumeration::kWalk};
 
   // KEY SCANNING
@@ -145,6 +147,12 @@ int main(int argc, char *argv[]) {
 
   scan_subcommand->add_flag("--bin", output_binary_keys, "Set this flag to export all found keys in binary format. Keys are named and enumerated starting by zero");
 
+  scan_subcommand->add_flag("--timing", timing,
+  "Per-stage timing: process capture, before action (suspend), heap enumeration, copy, each scanner, console report, "
+  "export, after action (resume) and total, plus the bytes copied. Printed at the end and, with -o, written to the JSON, "
+  "which becomes {\"keys\": [...], \"run\": {...}}; with --timing the JSON is written after the after action, "
+  "and also when no key was found.");
+
   // PROCESS SUBCOMMAND
   CLI::App* process_subcommand = app.add_subcommand("proc", "For manipulating all threads of the target process");
   process_subcommand->add_option("-p,--pid", pid, "PID of the target process")
@@ -178,16 +186,19 @@ int main(int argc, char *argv[]) {
 
   if (offline) cout << "[i] Offline input: " << dump_path << endl;
   else cout << "[i] Capturing PID: " << pid << endl;
+  double t = NowMs();
   auto scanner = [&]() -> ScannerFacade {
     if (offline) return ScannerFacade(dump_path, ScannerVector());
     return ScannerFacade(pid, ScannerVector(), OnDestroyAction::kDoNothing);
   }();
+  const double capture_ms = NowMs() - t;
   if (!offline && !scanner.IsProcessAlive()) {
     printf("[x] Process is not alive");
     exit(1);
   }
 
   // PRE-SCAN ACTIONS
+  t = NowMs();
   if (process_subcommand || scan_subcommand) {
     if (action_before != ActionOptions::kDoNothing) {
       ProgramResult pr =
@@ -204,8 +215,15 @@ int main(int argc, char *argv[]) {
     }
   }
 
+  const double before_ms = NowMs() - t;
+
   if (action_before == ActionOptions::kKill && scan_subcommand)
     return 0;
+
+  // The JSON document {"keys", "run"} (offline input or --timing) is written at the end, after the after action.
+  const bool write_document = !output_json.empty() && (offline || timing);
+  nlohmann::json keys_json;
+  double report_ms = 0, export_ms = 0, after_ms = 0;
 
   // SCANNING
   if (scan_subcommand) {
@@ -226,6 +244,7 @@ int main(int argc, char *argv[]) {
     printf("Starting key scan\n");
     auto keys = scanner.DoScan(extended_search_enabled ? HeapEnumeration::kExtended : heap_enumeration);
 
+    t = NowMs();
     printf("All found keys: \n");
     unsigned int i = 1;
     for (auto &key : keys) {
@@ -236,29 +255,24 @@ int main(int argc, char *argv[]) {
 
       printf("---\n\n");
     }
+    report_ms = NowMs() - t;
 
-    if (output_json != "") {
-      if (offline) {
-        // Keys as in live mode, plus the run information; written even when no key was found.
-        nlohmann::json run = {
-          {"mode", "offline"},
-          {"dump", dump_path},
-          {"pid", scanner.GetPid()},
-        };
-        nlohmann::json document = {{"keys", scanner.GetKeysAsJSON()}, {"run", run}};
-        cout << ScannerFacade::WriteJSON(output_json, document).GetResultInformation() << std::endl;
-      } else {
-        cout << scanner.ExportKeysToJSON(output_json).GetResultInformation() << std::endl;
-      }
+    t = NowMs();
+    if (write_document) {
+      keys_json = scanner.GetKeysAsJSON();
+    } else if (output_json != "") {
+      cout << scanner.ExportKeysToJSON(output_json).GetResultInformation() << std::endl;
     }
 
     if (output_binary_keys) {
       cout << " [i] Exporting keys in binary format\n";
       cout << scanner.ExportKeysToBinary().GetResultInformation() << std::endl;
     }
+    export_ms = NowMs() - t;
   }
 
   // POST-SCAN ACTIONS
+  t = NowMs();
   if (scan_subcommand) {
     if (action_after != ActionOptions::kDoNothing) {
       ProgramResult pr =
@@ -272,6 +286,45 @@ int main(int argc, char *argv[]) {
     } else {
       // else: perform no action over the process threads (only extract keys)
       printf(" [i] No post action selected\n");
+    }
+  }
+  after_ms = NowMs() - t;
+
+  if (scan_subcommand->parsed() && (offline || timing)) {
+    const ScanStats& stats = scanner.GetScanStats();
+    nlohmann::json run = {
+      {"mode", offline ? "offline" : "live"},
+      {"pid", scanner.GetPid()},
+      {"ranges", stats.ranges},
+      {"bytes_copied", stats.bytes_copied},
+    };
+    if (offline) run["dump"] = dump_path;
+    if (timing) {
+      nlohmann::json scanner_ms = nlohmann::json::object(), scanner_keys = nlohmann::json::object();
+      for (const auto& s : stats.scanners) {
+        scanner_ms[s.id] = s.ms;
+        scanner_keys[s.id] = s.keys_added;
+      }
+      run["keys_added"] = scanner_keys;
+      run["remote_reads"] = scanner.GetRemoteReads();
+      run["remote_read_bytes"] = scanner.GetRemoteReadBytes();
+      run["timing_ms"] = {
+        {"capture", capture_ms},           // opening the process (SeDebugPrivilege, OpenProcess) or the dump
+        {"before_action", before_ms},      // -b (suspend)
+        {"heap_enumeration", stats.enumerate_ms},
+        {"copy", stats.copy_ms},
+        {"scanners", scanner_ms},
+        {"scan", stats.scan_ms},           // enumeration + copy + scanners
+        {"report", report_ms},             // console listing of the keys
+        {"export", export_ms},             // JSON of the keys (and --bin files)
+        {"after_action", after_ms},        // -a (resume)
+        {"total", NowMs() - main_start},   // up to here; the JSON file write is not included
+      };
+      cout << "[i] Timing (ms): " << run["timing_ms"].dump() << ", bytes copied: " << stats.bytes_copied << endl;
+    }
+    if (write_document) {
+      nlohmann::json document = {{"keys", keys_json}, {"run", run}};
+      cout << ScannerFacade::WriteJSON(output_json, document).GetResultInformation() << std::endl;
     }
   }
 

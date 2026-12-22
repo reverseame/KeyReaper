@@ -18,6 +18,8 @@ class ScanStrategy {
 
   // iostream output
   virtual std::string GetName() const { return "Unnamed scanner"; };
+  // Name of the scanner on the command line (--scanners)
+  virtual std::string GetId() const = 0;
 
  protected:
   void SetPid(DWORD pid) { pid_ = pid; };
@@ -36,6 +38,7 @@ class CryptoAPIScan : public ScanStrategy {
    */
   static std::vector<BYTE> GetCryptoAPIFunctionsPattern(std::vector<uintptr_t>& function_list);
   std::string GetName() const override { return "CryptoAPI Key Scanner"; };
+  std::string GetId() const override { return "crapi"; };
 
  private:
   static bool cryptoapi_functions_initialized;
@@ -51,6 +54,7 @@ class CNGScan : public ScanStrategy {
   std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Scan(unsigned char* input_buffer, process_manipulation::HeapSegment heap_info, process_manipulation::ProcessCapturer& capturer) const override;
 
   std::string GetName() const override { return "CNG Key Scanner"; };
+  std::string GetId() const override { return "cng"; };
 };
 
 class RoundKeyScan : public ScanStrategy {
@@ -59,6 +63,7 @@ class RoundKeyScan : public ScanStrategy {
   std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Scan(unsigned char* input_buffer, process_manipulation::HeapSegment heap_info, process_manipulation::ProcessCapturer& capturer) const override;
 
   std::string GetName() const override { return "AES Round Key Scanner"; };
+  std::string GetId() const override { return "roundkey"; };
 };
 
 class ScannerVector {

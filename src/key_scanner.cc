@@ -48,11 +48,16 @@ std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunct
   // Main functionality
   // Capture memory and pass it to the analyzers
 
+  stats_ = ScanStats();
+  for (const auto& scanner : scanners_) stats_.scanners.push_back({scanner->GetId(), 0.0, 0});
+  const double scan_start = NowMs();
   vector<HeapSegment> heaps;
   ProgramResult r = capturer_.EnumerateHeaps(heaps, heap_enumeration);
+  stats_.enumerate_ms = NowMs() - scan_start;
   cout << r.GetResultInformation() << endl;
   if (!r.IsOk()) {
     cout << GetLastErrorAsString() << endl;
+    stats_.scan_ms = NowMs() - scan_start;
     return keys_;
   }
 
@@ -67,17 +72,27 @@ std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunct
     total_heap_size += heap.GetSize();
 
     auto buffer = vector<BYTE>();
+    double t = NowMs();
     ProgramResult result = capturer_.CopyHeapData(heap, &buffer);
+    stats_.copy_ms += NowMs() - t;
     cout << "Copy result: " <<  result.GetResultInformation() << endl;
 
     if (result.IsErr()) continue;
+    stats_.ranges++;
+    stats_.bytes_copied += buffer.size();
     
     cout << "Number of scanners: " << scanners_.size() << endl;
+    size_t i = 0;
     for (const auto& scanner : scanners_) {
       cout << " [" << scanner_count << "/" << total_scanners << "] Scanning with: " << scanner->GetName() << endl;
+      size_t keys_before = keys_.size();
+      t = NowMs();
       AddKeys(scanner->Scan(buffer.data(), heap, capturer_));
+      stats_.scanners[i].ms += NowMs() - t;
+      stats_.scanners[i++].keys_added += keys_.size() - keys_before;
     }
   }
+  stats_.scan_ms = NowMs() - scan_start;
 
   printf("\n================================\n");
   printf("Total heap size: 0x%X bytes", total_heap_size);
