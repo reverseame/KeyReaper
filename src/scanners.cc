@@ -3,6 +3,8 @@
 #include <functional>
 #include <algorithm>
 #include <iostream>
+#include <set>
+#include <string>
 
 #include "key.h"
 #include "scanners.h"
@@ -355,13 +357,37 @@ unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Extra
   return found_keys;
 }
 
+// Offline: the provider's function pointers as loaded in the dumped process. The dump's module list gives the base
+// of the module with the same file name and image size (the DLL loaded here, so the offsets agree). When it does
+// not list it, the local addresses are kept, which holds for a dump taken on the same boot (system DLLs are mapped
+// at the same base in every process).
+vector<uintptr_t> DumpFunctions(const vector<uintptr_t>& local, HMODULE module, const wchar_t* name,
+                                const ProcessCapturer& capturer) {
+  if (!capturer.IsOffline() || module == NULL) return local;
+  auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+  auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const BYTE*>(module) + dos->e_lfanew);
+  ULONG_PTR base = 0;
+  bool found = capturer.GetDumpModuleBase(name, nt->OptionalHeader.SizeOfImage, &base);
+  static set<wstring> reported;
+  if (reported.insert(name).second) {
+    if (found) wprintf(L" [i] Offline: %ls at %p in the dump (%p here)\n", name, (void*) base, (void*) module);
+    else wprintf(L" [!] Offline: %ls (same image size) not in the dump's module list, local addresses kept\n", name);
+  }
+  if (!found) return local;
+  vector<uintptr_t> out;
+  for (auto f : local) out.push_back(f - reinterpret_cast<uintptr_t>(module) + base);
+  return out;
+}
+
 unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> CryptoAPIScan::Scan(unsigned char *input_buffer, HeapSegment heap_info, ProcessCapturer& capturer) const {
   auto found_keys = unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction>();
 
   InitializeCryptoAPI();
   if (cryptoapi_functions_initialized) {
+    vector<uintptr_t> rsaenh = DumpFunctions(rsaenh_functions, rsaenh_base_address, L"rsaenh.dll", capturer);
+    vector<uintptr_t> dssenh = DumpFunctions(dssenh_functions, dssenh_base_address, L"dssenh.dll", capturer);
     // RSAENH
-    vector<BYTE> byte_pattern = GetCryptoAPIFunctionsPattern(rsaenh_functions);
+    vector<BYTE> byte_pattern = GetCryptoAPIFunctionsPattern(rsaenh);
     auto rsaenh_key_handles = SearchHCRYPTKEYs(input_buffer, heap_info, byte_pattern);
     
     if (rsaenh_key_handles.size() != 0) {
@@ -371,7 +397,7 @@ unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Crypt
     } else printf(" [!] No matches for RSAENH keys\n");
 
     // DSSENH
-    byte_pattern = GetCryptoAPIFunctionsPattern(dssenh_functions);
+    byte_pattern = GetCryptoAPIFunctionsPattern(dssenh);
     auto dssenh_key_handles = SearchHCRYPTKEYs(input_buffer, heap_info, byte_pattern);
 
     if (dssenh_key_handles.size() != 0) {

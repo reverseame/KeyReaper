@@ -263,6 +263,40 @@ ProcessCapturer::ProcessCapturer(unsigned int pid)
   }
 }
 
+ProcessCapturer::ProcessCapturer(const std::string& dump_path)
+    : pid_(0), suspended_(false), is_privileged_(false), is_controller_dll_injected_(false),
+    injection_failed_(true), is_mailslot_server_started_(false), mailslot_thread_handle_(NULL),
+    is_controller_server_running_(false), injection_client_(0), proc_handle_(NULL),
+    fnNtQueryInformationProcess_(NULL), fnNtQueryVirtualMemory_(NULL), controller_server_handle_(NULL),
+    dump_(make_unique<MinidumpReader>()) {
+  ProgramResult pr = dump_->Open(dump_path);
+  cout << pr.GetResultInformation() << endl;
+  if (pr.IsErr()) exit(1);
+  pid_ = dump_->ProcessId();
+}
+
+bool ProcessCapturer::GetDumpModuleBase(const wstring& name, DWORD image_size, ULONG_PTR* base) const {
+  if (!dump_) return false;
+  for (const auto& m : dump_->Modules()) {
+    if (m.name == name && m.size == image_size && m.base <= static_cast<ULONG_PTR>(-1)) {
+      *base = static_cast<ULONG_PTR>(m.base);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ProcessCapturer::ReadExact(ULONG_PTR va, void* out, SIZE_T size) const {
+  if (dump_) return va && dump_->Read(va, out, size);
+  SIZE_T got = 0;
+  return va && ReadProcessMemory(proc_handle_, reinterpret_cast<LPCVOID>(va), out, size, &got) && got == size;
+}
+
+bool ProcessCapturer::QueryRegion(ULONG_PTR va, MEMORY_BASIC_INFORMATION& mbi) const {
+  if (dump_) return dump_->Query(va, mbi);
+  return VirtualQueryEx(proc_handle_, reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi)) != 0;
+}
+
 ProcessCapturer::~ProcessCapturer() {
   if (proc_handle_ != NULL) CloseHandle(proc_handle_);
   cout << "[cleanup] " << StopControllerServerOnProcess().GetResultInformation() << endl;
@@ -517,6 +551,7 @@ error_handling::ProgramResult ProcessCapturer::InitializeExports() {
 }
 
 bool ProcessCapturer::IsProcessAlive() const {
+  if (dump_) return false;
   bool is_alive = false;
 
   HANDLE process_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid_);
@@ -532,6 +567,14 @@ bool ProcessCapturer::IsProcessAlive() const {
 }
 
 ProgramResult ProcessCapturer::GetMemoryChunk(LPCVOID start, SIZE_T size, BYTE* buffer, SIZE_T* bytes_read) {
+  if (dump_) {
+    if (size == 0) return ErrorResult("Empty copy requested");
+    bool ok = dump_->Read(reinterpret_cast<ULONG_PTR>(start), buffer, size);
+    *bytes_read = ok ? size : 0;
+    if (ok) return OkResult("Data copied");
+    return ErrorResult("Range not in the dump");
+  }
+
   if (proc_handle_ == NULL) {
     return ErrorResult(PROC_OPEN_ERR_MSG);
   }
@@ -616,6 +659,13 @@ ProgramResult ProcessCapturer::StopControllerServerOnProcess(bool terminate) {
 }
 
 ProgramResult ProcessCapturer::CopyPEB(void* peb) {
+  if (dump_) {
+    ULONG_PTR peb_address = reinterpret_cast<ULONG_PTR>(GetPEBLocation());
+    if (!peb_address) return ErrorResult("PEB not found in the dump (no thread with a readable TEB)");
+    ZeroMemory(peb, sizeof(PEB));
+    if (!dump_->ReadPadded(peb_address, peb, sizeof(PEB))) return ErrorResult("PEB not in the dump");
+    return OkResult("PEB successfully copied");
+  }
   if (proc_handle_ == NULL) return ErrorResult("The handle to the process is not available");
   
   void* peb_address = GetPEBLocation();
@@ -635,6 +685,7 @@ ProgramResult ProcessCapturer::CopyPEB(void* peb) {
 }
 
 void* ProcessCapturer::GetPEBLocation() {
+  if (dump_) return reinterpret_cast<void*>(dump_->PebAddress());
   if (proc_handle_ == NULL) return nullptr;
   if (fnNtQueryInformationProcess_ == NULL) return nullptr;
 
@@ -689,6 +740,7 @@ ProgramResult ProcessCapturer::StopMailSlotExporterOnServer() {
 }
 
 ProgramResult ProcessCapturer::GetKeyBlobFromRemote(HCRYPTKEY key_handle, DWORD blob_type, vector<BYTE>& key_blob, cryptoapi::CryptoAPIProvider provider) {
+  if (dump_) return ErrorResult("Offline (minidump) input: no process to export the key blob from");
   auto res = InjectControllerOnProcess(); // OK if it's already injected
   if (res.IsErr()) return res;
 
@@ -726,12 +778,12 @@ void ProcessCapturer::WriteBufferToFile(unsigned char* buffer, SIZE_T size, stri
 // Adds every committed, private, accessible region of the reservation that contains `address`.
 // A heap segment reserves a range and commits it in pieces as it grows, so its committed part is
 // not always one contiguous region; stopping at the first gap misses objects allocated later.
-static void AddAllocationRegions(HANDLE process, ULONG_PTR address, vector<HeapSegment>& heaps) {
+static void AddAllocationRegions(const ProcessCapturer& process, ULONG_PTR address, vector<HeapSegment>& heaps) {
   MEMORY_BASIC_INFORMATION mbi;
-  if (!VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &mbi, sizeof(mbi))) return;
+  if (!process.QueryRegion(address, mbi)) return;
   ULONG_PTR allocation = reinterpret_cast<ULONG_PTR>(mbi.AllocationBase);
   ULONG_PTR current = allocation;
-  while (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(current), &mbi, sizeof(mbi)) &&
+  while (process.QueryRegion(current, mbi) &&
          reinterpret_cast<ULONG_PTR>(mbi.AllocationBase) == allocation) {
     ULONG_PTR base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress);
     bool readable = !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && mbi.Protect != 0;
@@ -759,7 +811,8 @@ ProgramResult ProcessCapturer::ExtendedHeapSearch(vector<HeapSegment> &heaps) {
   auto buffer = vector<BYTE>(sizeof(nt_heap::HEAP_SEGMENT)); // allocate space for copying the heap segment
   while (true) {
     MEMORY_BASIC_INFORMATION mbi;
-    if (fnNtQueryVirtualMemory_(proc_handle_, address, MemoryBasicInformation, &mbi, sizeof(mbi), NULL) != 0) {
+    if (dump_ ? !dump_->Query(reinterpret_cast<ULONG_PTR>(address), mbi)
+              : fnNtQueryVirtualMemory_(proc_handle_, address, MemoryBasicInformation, &mbi, sizeof(mbi), NULL) != 0) {
       break;
     } // Stop if querying fails (end of memory space)
 
@@ -782,7 +835,7 @@ ProgramResult ProcessCapturer::ExtendedHeapSearch(vector<HeapSegment> &heaps) {
       if (result.IsOk() && bytes_read == sizeof(nt_heap::HEAP_SEGMENT)) {
         nt_heap::PHEAP_SEGMENT heap_segment = (nt_heap::PHEAP_SEGMENT) buffer.data();
         if ((void*) heap_segment->BaseAddress == mbi.BaseAddress) {
-          AddAllocationRegions(proc_handle_, (ULONG_PTR) address, heaps);
+          AddAllocationRegions(*this, (ULONG_PTR) address, heaps);
         }
       } else printf("[x] Error copying the remote heap segment\n");
     }
@@ -794,6 +847,10 @@ ProgramResult ProcessCapturer::ExtendedHeapSearch(vector<HeapSegment> &heaps) {
 }
 
 ProgramResult ProcessCapturer::SimpleHeapSearch(vector<HeapSegment>& heaps) {
+  if (dump_) {
+    printf("The Toolhelp heap list needs the live process, using the heap walk on the dump\n");
+    return WalkHeapSearch(heaps);
+  }
   HEAPLIST32 hl;
   HANDLE hHeapSnap = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, pid_);
   hl.dwSize = sizeof(HEAPLIST32);
@@ -816,8 +873,8 @@ ProgramResult ProcessCapturer::SimpleHeapSearch(vector<HeapSegment>& heaps) {
       if( Heap32First(&he, pid_, hl.th32HeapID )) {
         // The heap handle is the base of its first segment; the first block may lie elsewhere.
         size_t before = heaps.size();
-        AddAllocationRegions(proc_handle_, (ULONG_PTR) hl.th32HeapID, heaps);
-        AddAllocationRegions(proc_handle_, (ULONG_PTR) he.dwAddress, heaps);
+        AddAllocationRegions(*this, (ULONG_PTR) hl.th32HeapID, heaps);
+        AddAllocationRegions(*this, (ULONG_PTR) he.dwAddress, heaps);
         if (heaps.size() == before) printf(" [x] Failed to acquire heap region size or base address\n");
       } else printf(" [x] Failed to query one of the heaps");
 
@@ -867,13 +924,12 @@ constexpr SIZE_T kCopyOverlap = 64 << 10;
 
 using Ranges = vector<pair<ULONG_PTR, ULONG_PTR>>;
 
-bool ReadRemote(HANDLE process, ULONG_PTR va, void* out, SIZE_T size) {
-  SIZE_T got = 0;
-  return va && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(va), out, size, &got) && got == size;
+bool ReadRemote(const ProcessCapturer& process, ULONG_PTR va, void* out, SIZE_T size) {
+  return process.ReadExact(va, out, size);
 }
 
 template <typename T>
-bool ReadRemote(HANDLE process, ULONG_PTR va, T* out) { return ReadRemote(process, va, out, sizeof(T)); }
+bool ReadRemote(const ProcessCapturer& process, ULONG_PTR va, T* out) { return ReadRemote(process, va, out, sizeof(T)); }
 
 bool Readable(const MEMORY_BASIC_INFORMATION& mbi) {
   return mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && mbi.Protect != 0 &&
@@ -881,9 +937,9 @@ bool Readable(const MEMORY_BASIC_INFORMATION& mbi) {
 }
 
 // Committed, private, readable parts of [lo, hi).
-void AddCommitted(HANDLE process, ULONG_PTR lo, ULONG_PTR hi, Ranges& out) {
+void AddCommitted(const ProcessCapturer& process, ULONG_PTR lo, ULONG_PTR hi, Ranges& out) {
   MEMORY_BASIC_INFORMATION mbi;
-  for (ULONG_PTR va = lo; va < hi && VirtualQueryEx(process, reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi));) {
+  for (ULONG_PTR va = lo; va < hi && process.QueryRegion(va, mbi);) {
     ULONG_PTR base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress), end = base + mbi.RegionSize;
     if (Readable(mbi)) out.emplace_back(max(base, lo), min(end, hi));
     va = end;
@@ -891,12 +947,12 @@ void AddCommitted(HANDLE process, ULONG_PTR lo, ULONG_PTR hi, Ranges& out) {
 }
 
 // Committed, private, readable parts of the VirtualAlloc reservation that contains `va`.
-void AddReservation(HANDLE process, ULONG_PTR va, Ranges& out) {
+void AddReservation(const ProcessCapturer& process, ULONG_PTR va, Ranges& out) {
   MEMORY_BASIC_INFORMATION mbi;
-  if (!VirtualQueryEx(process, reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi))) return;
+  if (!process.QueryRegion(va, mbi)) return;
   ULONG_PTR allocation = reinterpret_cast<ULONG_PTR>(mbi.AllocationBase);
   for (ULONG_PTR cur = allocation;
-       VirtualQueryEx(process, reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) &&
+       process.QueryRegion(cur, mbi) &&
        reinterpret_cast<ULONG_PTR>(mbi.AllocationBase) == allocation;
        cur = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress) + mbi.RegionSize) {
     ULONG_PTR base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress);
@@ -905,7 +961,7 @@ void AddReservation(HANDLE process, ULONG_PTR va, Ranges& out) {
 }
 
 // Flinks of the LIST_ENTRY ring at `head` (the head excluded); stops at the first broken Blink.
-vector<ULONG_PTR> WalkList(HANDLE process, ULONG_PTR head) {
+vector<ULONG_PTR> WalkList(const ProcessCapturer& process, ULONG_PTR head) {
   vector<ULONG_PTR> out;
   ULONG_PTR prev = head, cur = 0, back = 0;
   if (!ReadRemote(process, head, &cur)) return out;
@@ -925,7 +981,7 @@ vector<ULONG_PTR> WalkList(HANDLE process, ULONG_PTR head) {
 // _SEGMENT_HEAP (x64): SegContexts[2] at 0x100, 0xc0 bytes each (SegmentMask +0, Heap +0x38, SegmentListHead
 // +0x48); LargeAllocMetadata (_RTL_RB_TREE: Root, Min with the Encoded bit) at 0x48; _HEAP_LARGE_ALLOC_DATA:
 // Left +0, Right +8, VirtualAddress +0x18 (low 16 bits: UnusedBytes).
-void WalkSegmentHeap(HANDLE process, ULONG_PTR heap, Ranges& out, size_t& segments, size_t& large) {
+void WalkSegmentHeap(const ProcessCapturer& process, ULONG_PTR heap, Ranges& out, size_t& segments, size_t& large) {
   for (int i = 0; i < 2; i++) {
     ULONG_PTR ctx = heap + 0x100 + i * 0xC0, owner = 0, mask = 0;
     if (!ReadRemote(process, ctx + 0x38, &owner) || owner != heap || !ReadRemote(process, ctx, &mask)) {
@@ -972,19 +1028,19 @@ ProgramResult ProcessCapturer::WalkHeapSearch(vector<HeapSegment>& heaps) {
   set<ULONG_PTR> from_peb, all;
   vector<ULONG_PTR> listed(peb.NumberOfHeaps);
   if (peb.NumberOfHeaps &&
-      ReadRemote(proc_handle_, reinterpret_cast<ULONG_PTR>(peb.ProcessHeaps), listed.data(), listed.size() * sizeof(ULONG_PTR)))
+      ReadRemote(*this, reinterpret_cast<ULONG_PTR>(peb.ProcessHeaps), listed.data(), listed.size() * sizeof(ULONG_PTR)))
     from_peb.insert(listed.begin(), listed.end());
   all = from_peb;
   MEMORY_BASIC_INFORMATION mbi;
-  for (ULONG_PTR va = 0; VirtualQueryEx(proc_handle_, reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi));) {
+  for (ULONG_PTR va = 0; QueryRegion(va, mbi);) {
     ULONG_PTR base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress), next = base + mbi.RegionSize;
     ULONG sig = 0, heap_sig = 0;
     ULONG_PTR owner = 0;
     if (base == reinterpret_cast<ULONG_PTR>(mbi.AllocationBase) && Readable(mbi) &&
-        ReadRemote(proc_handle_, base + kSegSignature, &sig) &&
+        ReadRemote(*this, base + kSegSignature, &sig) &&
         (sig == kSegmentHeapSignatureValue ||
-         (sig == kSegmentSignatureValue && ReadRemote(proc_handle_, base + kSegHeap, &owner) && owner == base &&
-          ReadRemote(proc_handle_, base + kHeapSignature, &heap_sig) && heap_sig == kHeapSignatureValue)))
+         (sig == kSegmentSignatureValue && ReadRemote(*this, base + kSegHeap, &owner) && owner == base &&
+          ReadRemote(*this, base + kHeapSignature, &heap_sig) && heap_sig == kHeapSignatureValue)))
       all.insert(base);
     if (next <= va) break;
     va = next;
@@ -994,42 +1050,42 @@ ProgramResult ProcessCapturer::WalkHeapSearch(vector<HeapSegment>& heaps) {
   size_t nt = 0, segment_heaps = 0, segments = 0, large = 0;
   for (ULONG_PTR heap : all) {
     ULONG sig = 0;
-    if (!VirtualQueryEx(proc_handle_, reinterpret_cast<LPCVOID>(heap), &mbi, sizeof(mbi)) || mbi.Type != MEM_PRIVATE ||
-        !ReadRemote(proc_handle_, heap + kSegSignature, &sig))
+    if (!QueryRegion(heap, mbi) || mbi.Type != MEM_PRIVATE ||
+        !ReadRemote(*this, heap + kSegSignature, &sig))
       continue;  // heaps in mapped sections (CSR port heap) are not read, as in the other modes
     if (sig == kSegmentHeapSignatureValue) {
       segment_heaps++;
-      AddReservation(proc_handle_, heap, ranges);
+      AddReservation(*this, heap, ranges);
 #ifdef _WIN64
-      WalkSegmentHeap(proc_handle_, heap, ranges, segments, large);
+      WalkSegmentHeap(*this, heap, ranges, segments, large);
 #else
       printf(" [!] Segment heap %p: 32-bit layout not walked, header reservation only\n", (void*) heap);
 #endif
       continue;
     }
     ULONG heap_sig = 0;
-    if (sig != kSegmentSignatureValue || !ReadRemote(proc_handle_, heap + kHeapSignature, &heap_sig) ||
+    if (sig != kSegmentSignatureValue || !ReadRemote(*this, heap + kHeapSignature, &heap_sig) ||
         heap_sig != kHeapSignatureValue) {
       printf(" [!] %p is not a heap (signature %08lX)\n", (void*) heap, sig);
       continue;
     }
     nt++;
     size_t before = ranges.size();
-    for (ULONG_PTR entry : WalkList(proc_handle_, heap + kHeapSegmentList)) {
+    for (ULONG_PTR entry : WalkList(*this, heap + kHeapSegmentList)) {
       ULONG_PTR segment = entry - kSegListEntry, owner = 0, base = 0, last = 0;
       ULONG seg_sig = 0;
-      if (!ReadRemote(proc_handle_, segment + kSegSignature, &seg_sig) || seg_sig != kSegmentSignatureValue ||
-          !ReadRemote(proc_handle_, segment + kSegHeap, &owner) || owner != heap ||
-          !ReadRemote(proc_handle_, segment + kSegBase, &base) || !ReadRemote(proc_handle_, segment + kSegLastValid, &last)) {
+      if (!ReadRemote(*this, segment + kSegSignature, &seg_sig) || seg_sig != kSegmentSignatureValue ||
+          !ReadRemote(*this, segment + kSegHeap, &owner) || owner != heap ||
+          !ReadRemote(*this, segment + kSegBase, &base) || !ReadRemote(*this, segment + kSegLastValid, &last)) {
         printf(" [!] Heap %p: bad segment at %p\n", (void*) heap, (void*) segment);
         continue;
       }
-      AddCommitted(proc_handle_, base, last, ranges);
+      AddCommitted(*this, base, last, ranges);
       segments++;
     }
-    if (ranges.size() == before) AddReservation(proc_handle_, heap, ranges);  // segment list unreadable
-    for (ULONG_PTR entry : WalkList(proc_handle_, heap + kHeapVirtualAllocd)) {
-      AddReservation(proc_handle_, entry, ranges);  // the entry lies inside its block's reservation
+    if (ranges.size() == before) AddReservation(*this, heap, ranges);  // segment list unreadable
+    for (ULONG_PTR entry : WalkList(*this, heap + kHeapVirtualAllocd)) {
+      AddReservation(*this, entry, ranges);  // the entry lies inside its block's reservation
       large++;
     }
   }
@@ -1066,6 +1122,11 @@ ProgramResult ProcessCapturer::EnumerateHeaps(vector<HeapSegment>& heaps, HeapEn
 }
 
 ProgramResult ProcessCapturer::CopyHeapData(HeapSegment heap_to_copy, vector<BYTE>* buffer) { 
+  if (dump_) {
+    buffer->resize(heap_to_copy.GetSize());
+    dump_->ReadPadded(heap_to_copy.GetBaseAddress(), buffer->data(), buffer->size());
+    return OkResult("Heap copied succcessfully");
+  }
   if (!proc_handle_) return ErrorResult("Failed to open process handle");
 
   buffer->resize(heap_to_copy.GetSize());

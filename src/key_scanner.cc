@@ -105,6 +105,23 @@ ProgramResult ScannerFacade::ExportKeysToJSON(string output_json) {
   return OkResult("Exported keys to: " + output_json);
 }
 
+nlohmann::json ScannerFacade::GetKeysAsJSON() const {
+  nlohmann::json keys = nlohmann::json::array();
+  for (auto &key : keys_) {
+    keys += key->GetKeyAsJSON();
+  }
+  return keys;
+}
+
+ProgramResult ScannerFacade::WriteJSON(const string& output_json, const nlohmann::json& data) {
+  cout << "[i] Exporting keys to " << output_json << endl;
+  ofstream file(output_json);
+  file << data.dump(2);  // Pretty print
+  file.close();
+  if (!file) return ErrorResult("Could not write: " + output_json);
+  return OkResult("Exported keys to: " + output_json);
+}
+
 ProgramResult ScannerFacade::ExportKeysToBinary() {
   ProgramResult result = OkResult("All keys were successfully exported");
   
@@ -255,6 +272,11 @@ void ScannerFacade::AddKeys(std::unordered_set<std::shared_ptr<Key>, Key::KeyHas
 ScannerFacade::ScannerFacade(int pid, ScannerVector strategies, OnDestroyAction on_destroy)
     : pid_(pid), scanners_(move(strategies)), on_destroy_(on_destroy), capturer_(ProcessCapturer(pid)), keys_() {
 
+}
+
+ScannerFacade::ScannerFacade(const string& dump_path, ScannerVector strategies)
+    : pid_(0), scanners_(move(strategies)), on_destroy_(OnDestroyAction::kDoNothing), capturer_(ProcessCapturer(dump_path)), keys_() {
+  pid_ = capturer_.GetPid();
 }
 
 ScannerFacade::~ScannerFacade() {

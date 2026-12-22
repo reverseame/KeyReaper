@@ -95,6 +95,7 @@ add_executable(${EXECUTABLE_NAME}
     ${SOURCE_BASE_DIR}/injection/custom_ipc.cc
     ${SOURCE_BASE_DIR}/injection/injector.cc
     ${SOURCE_BASE_DIR}/process_capturer.cc
+    ${SOURCE_BASE_DIR}/minidump.cc
     ${CMAKE_CURRENT_BINARY_DIR}/main.cc
 )
 

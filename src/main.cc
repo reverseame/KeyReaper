@@ -100,23 +100,34 @@ int main(int argc, char *argv[]) {
   std::vector<unsigned long> excluded_threads;
   bool output_binary_keys = false;
   bool extended_search_enabled = false;
+  string dump_path = "";
   HeapEnumeration heap_enumeration{HeapEnumeration::kWalk};
 
   // KEY SCANNING
   CLI::App* scan_subcommand = app.add_subcommand("scan", "Scan for keys in the process. It is possible to add more than one at a time");
   app.require_subcommand(1);
-  scan_subcommand->add_option("-b,--before", action_before, "Action to perform before the scan over the threads of the process")
+  auto before_option = scan_subcommand->add_option("-b,--before", action_before, "Action to perform before the scan over the threads of the process")
     ->transform(actions_transformer);
-  scan_subcommand->add_option("-a,--after", action_after, "Action to perform after the scan over the threads of the process")
+  auto after_option = scan_subcommand->add_option("-a,--after", action_after, "Action to perform after the scan over the threads of the process")
     ->transform(actions_transformer);
 
   scan_subcommand->add_option("-o,--output", output_json, 
   "Output file for the keys JSON. If not specified, no file is exported."
   "If a file exists with the same name, it gets overwritten.");
 
-  scan_subcommand->add_option("-p,--pid", pid, "PID of the target process")
-    ->required()
+  auto pid_option = scan_subcommand->add_option("-p,--pid", pid, "PID of the target process (required unless --dump is given)")
     ->check(CLI::NonNegativeNumber);
+
+  auto dump_option = scan_subcommand->add_option("--dump", dump_path,
+  "Offline input: scan a full-memory minidump (MiniDumpWithFullMemory; with MiniDumpWithFullMemoryInfo for the exact "
+  "region map) instead of a live process. The heaps are found with the same heap walk on the dumped memory, and the "
+  "same scanners run on them. Nothing is injected, so CryptoAPI key blobs that need CryptExportKey in the target "
+  "(RSA/DSS) are not exported. Use the build of the target's bitness (x86 for WoW64 processes). The output JSON is "
+  "{\"keys\": [...], \"run\": {\"mode\": \"offline\", ...}}.")
+    ->check(CLI::ExistingFile)
+    ->excludes(pid_option)
+    ->excludes(before_option)
+    ->excludes(after_option);
   
   scan_subcommand->add_flag("-x", extended_search_enabled, "Same as --heap extended: finds heap segments by scanning the memory regions for segment headers (NT Heaps only).")
     ->default_val(false);
@@ -146,22 +157,32 @@ int main(int argc, char *argv[]) {
 
   // TODO: THREAD HANDLING
   scan_subcommand->add_option("-e,--exclude-threads", excluded_threads, "Thread IDs to exclude from the pause. Will not work with ntpause")
-    ->check(CLI::PositiveNumber);
+    ->check(CLI::PositiveNumber)
+    ->excludes(dump_option);
 
   process_subcommand->add_option("-e,--exclude-threads", excluded_threads, "Thread IDs to exclude from the pause. Will not work with ntpause")
   ->check(CLI::PositiveNumber);
 
   // Macro for parsing and error checking (will exit if parsing fails)
   CLI11_PARSE(app, argc, argv);
+  const bool offline = !dump_path.empty();
+  if (scan_subcommand->parsed() && !offline && pid_option->count() == 0) {
+    cerr << "--pid is required (or --dump for offline input)\n";
+    return 106;  // CLI11's exit code for a missing required option
+  }
 
   if (!LoadConfig()) {
     cerr << "[x] An error happened while loading the configuration\n";
     return 1;
   }
 
-  cout << "[i] Capturing PID: " << pid << endl;
-  auto scanner = ScannerFacade(pid, ScannerVector(), OnDestroyAction::kDoNothing);
-  if (!scanner.IsProcessAlive()) {
+  if (offline) cout << "[i] Offline input: " << dump_path << endl;
+  else cout << "[i] Capturing PID: " << pid << endl;
+  auto scanner = [&]() -> ScannerFacade {
+    if (offline) return ScannerFacade(dump_path, ScannerVector());
+    return ScannerFacade(pid, ScannerVector(), OnDestroyAction::kDoNothing);
+  }();
+  if (!offline && !scanner.IsProcessAlive()) {
     printf("[x] Process is not alive");
     exit(1);
   }
@@ -217,7 +238,18 @@ int main(int argc, char *argv[]) {
     }
 
     if (output_json != "") {
-      cout << scanner.ExportKeysToJSON(output_json).GetResultInformation() << std::endl;
+      if (offline) {
+        // Keys as in live mode, plus the run information; written even when no key was found.
+        nlohmann::json run = {
+          {"mode", "offline"},
+          {"dump", dump_path},
+          {"pid", scanner.GetPid()},
+        };
+        nlohmann::json document = {{"keys", scanner.GetKeysAsJSON()}, {"run", run}};
+        cout << ScannerFacade::WriteJSON(output_json, document).GetResultInformation() << std::endl;
+      } else {
+        cout << scanner.ExportKeysToJSON(output_json).GetResultInformation() << std::endl;
+      }
     }
 
     if (output_binary_keys) {

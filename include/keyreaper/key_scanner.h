@@ -29,6 +29,8 @@ class ScannerFacade {
  public:
   // Constructors and destructor
   ScannerFacade(int pid, ScannerVector strategies, OnDestroyAction on_destroy = OnDestroyAction::kPauseProcess);
+  /** Offline mode: scans a full-memory minidump instead of a live process (see ProcessCapturer). */
+  ScannerFacade(const std::string& dump_path, ScannerVector strategies);
   ~ScannerFacade();
 
   // Proxy methods for handling the process
@@ -38,9 +40,16 @@ class ScannerFacade {
 
   // Query
   bool IsProcessAlive() const;
+  bool IsOffline() const { return capturer_.IsOffline(); }
+  /** PID of the target (offline: the one recorded in the dump, 0 if absent). */
+  DWORD GetPid() const { return capturer_.GetPid(); }
   std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> DoScan(process_manipulation::HeapEnumeration heap_enumeration);
   std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> GetKeys();  
   error_handling::ProgramResult ExportKeysToJSON(std::string output_json);
+  /** The recovered keys as the JSON array that ExportKeysToJSON writes. */
+  nlohmann::json GetKeysAsJSON() const;
+  /** Writes `data` to `output_json` (overwritten) in the format of ExportKeysToJSON. */
+  static error_handling::ProgramResult WriteJSON(const std::string& output_json, const nlohmann::json& data);
   error_handling::ProgramResult ExportKeysToBinary();
 
   // Strategies

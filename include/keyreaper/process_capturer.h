@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <vector>
+#include <memory>
+#include <string>
 #include <tlhelp32.h>
 
 #include "ntdll.h"
@@ -10,6 +12,7 @@
 #include "injection/custom_ipc.h"
 #include "program_result.h"
 #include "cryptoapi.h"
+#include "minidump.h"
 
 namespace nt_suspend {
 // https://ntopcode.wordpress.com/2018/01/16/anatomy-of-the-thread-suspension-mechanism-in-windows-windows-internals/
@@ -73,7 +76,24 @@ class ProcessCapturer {
  public:
   // Constructors
   ProcessCapturer(unsigned int pid);
+  /**
+   * Offline mode: the process is a full-memory minidump. Memory reads, the region map and the PEB come from
+   * the dump; nothing that needs the live process (threads, injection, Toolhelp) is available.
+   */
+  explicit ProcessCapturer(const std::string& dump_path);
   ~ProcessCapturer();
+
+  bool IsOffline() const { return dump_ != nullptr; }
+  /**
+   * Offline mode: base address in the dumped process of the module with this file name (lower case) and
+   * image size. False when the dump does not list it, or in live mode.
+   */
+  bool GetDumpModuleBase(const std::wstring& name, DWORD image_size, ULONG_PTR* base) const;
+
+  /** `size` bytes at `va` of the process (or dump); false unless all of them can be read. */
+  bool ReadExact(ULONG_PTR va, void* out, SIZE_T size) const;
+  /** VirtualQueryEx on the process (or the region map of the dump). */
+  bool QueryRegion(ULONG_PTR va, MEMORY_BASIC_INFORMATION& mbi) const;
 
   // Process manipulation interface
   /**
@@ -294,6 +314,7 @@ class ProcessCapturer {
   bool is_mailslot_server_started_;
   HANDLE mailslot_thread_handle_;
   HANDLE controller_server_handle_;
+  std::unique_ptr<MinidumpReader> dump_;  // offline mode
 };
 
 } // namespace process_manipulation
