@@ -70,6 +70,7 @@ enum class HeapEnumeration {
   kWalk,      // heap structures: every segment, large block and Segment Heap structure of each heap
   kToolhelp,  // Toolhelp heap list; the committed regions of the reservations holding each heap's base and first block
   kExtended,  // memory scan for heap segment headers (-x)
+  kPrivate,   // not the heaps: every committed private writable region (--scope private)
 };
 
 class ProcessCapturer {
@@ -302,6 +303,12 @@ class ProcessCapturer {
    * segments and large allocations.
    */
   error_handling::ProgramResult WalkHeapSearch(std::vector<HeapSegment>& heaps);
+  /**
+   * Every committed MEM_PRIVATE region with a writable protection (PAGE_READWRITE, PAGE_WRITECOPY and their
+   * execute variants), without guard pages: heaps, thread stacks, VirtualAlloc'd buffers. Image sections
+   * (.data, .bss) and mapped views are not included.
+   */
+  error_handling::ProgramResult PrivateMemorySearch(std::vector<HeapSegment>& heaps);
 
   HANDLE proc_handle_;
   pNtQueryInformationProcess fnNtQueryInformationProcess_;

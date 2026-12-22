@@ -938,6 +938,25 @@ bool Readable(const MEMORY_BASIC_INFORMATION& mbi) {
          !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
 }
 
+// Merges the ranges, then cuts them into copy pieces; returns the number of merged ranges.
+size_t AppendPieces(Ranges ranges, vector<HeapSegment>& heaps) {
+  sort(ranges.begin(), ranges.end());
+  Ranges merged;
+  for (auto& r : ranges) {
+    if (!merged.empty() && r.first <= merged.back().second) merged.back().second = max(merged.back().second, r.second);
+    else merged.push_back(r);
+  }
+  for (auto [lo, hi] : merged) {
+    while (true) {
+      SIZE_T n = min<SIZE_T>(hi - lo, kMaxCopy);
+      heaps.push_back(HeapSegment(lo, n));
+      if (lo + n >= hi) break;
+      lo += n - kCopyOverlap;
+    }
+  }
+  return merged.size();
+}
+
 // Committed, private, readable parts of [lo, hi).
 void AddCommitted(const ProcessCapturer& process, ULONG_PTR lo, ULONG_PTR hi, Ranges& out) {
   MEMORY_BASIC_INFORMATION mbi;
@@ -1092,25 +1111,36 @@ ProgramResult ProcessCapturer::WalkHeapSearch(vector<HeapSegment>& heaps) {
     }
   }
 
-  // Merge, then cut into copy pieces.
-  sort(ranges.begin(), ranges.end());
-  Ranges merged;
-  for (auto& r : ranges) {
-    if (!merged.empty() && r.first <= merged.back().second) merged.back().second = max(merged.back().second, r.second);
-    else merged.push_back(r);
-  }
-  for (auto [lo, hi] : merged) {
-    while (true) {
-      SIZE_T n = min<SIZE_T>(hi - lo, kMaxCopy);
-      heaps.push_back(HeapSegment(lo, n));
-      if (lo + n >= hi) break;
-      lo += n - kCopyOverlap;
-    }
-  }
+  size_t merged = AppendPieces(move(ranges), heaps);
   printf("[i] Heap walk: %zu heaps (%zu in the PEB), %zu NT heaps, %zu segment heaps, %zu segments, %zu large blocks, %zu ranges\n",
-         all.size(), from_peb.size(), nt, segment_heaps, segments, large, merged.size());
+         all.size(), from_peb.size(), nt, segment_heaps, segments, large, merged);
   if (heaps.empty()) return ErrorResult("No heap found");
   return OkResult("Heaps enumerated successfully");
+}
+
+ProgramResult ProcessCapturer::PrivateMemorySearch(vector<HeapSegment>& heaps) {
+  if (dump_ && !dump_->HasMemoryInfo())
+    return ErrorResult("--scope private needs the region map of the dump (MiniDumpWithFullMemoryInfo)");
+  Ranges ranges;
+  SIZE_T bytes = 0;
+  MEMORY_BASIC_INFORMATION mbi;
+  for (ULONG_PTR va = 0; QueryRegion(va, mbi);) {
+    ULONG_PTR base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress), next = base + mbi.RegionSize;
+    DWORD protection = mbi.Protect & 0xFF;  // without the PAGE_GUARD, PAGE_NOCACHE and PAGE_WRITECOMBINE modifiers
+    bool writable = protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
+                    protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
+    if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && writable && !(mbi.Protect & PAGE_GUARD)) {
+      ranges.emplace_back(base, next);
+      bytes += mbi.RegionSize;
+    }
+    if (next <= va) break;
+    va = next;
+  }
+  size_t regions = ranges.size();
+  size_t merged = AppendPieces(move(ranges), heaps);
+  printf("[i] Private writable memory: %zu regions, %zu ranges, 0x%zX bytes\n", regions, merged, (size_t) bytes);
+  if (heaps.empty()) return ErrorResult("No private writable memory found");
+  return OkResult("Private memory enumerated successfully");
 }
 
 ProgramResult ProcessCapturer::EnumerateHeaps(vector<HeapSegment>& heaps, HeapEnumeration mode) {
@@ -1119,6 +1149,7 @@ ProgramResult ProcessCapturer::EnumerateHeaps(vector<HeapSegment>& heaps, HeapEn
   switch (mode) {
     case HeapEnumeration::kExtended: return ExtendedHeapSearch(heaps);  // memory regions with a heap segment header
     case HeapEnumeration::kToolhelp: return SimpleHeapSearch(heaps);    // Toolhelp heap snapshot (CreateToolhelp32Snapshot)
+    case HeapEnumeration::kPrivate: return PrivateMemorySearch(heaps);  // all private writable memory (--scope private)
     default: return WalkHeapSearch(heaps);                              // heap structures
   }
 }

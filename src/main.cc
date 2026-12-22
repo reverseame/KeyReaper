@@ -41,6 +41,12 @@ std::map<std::string, ScannerOptions> scanners_map {
   {"cng", ScannerOptions::kCNGScan },
 };
 
+enum class ScopeOptions : int { kHeap, kPrivate };
+std::map<std::string, ScopeOptions> scope_map {
+  {"heap", ScopeOptions::kHeap },
+  {"private", ScopeOptions::kPrivate },
+};
+
 std::map<std::string, HeapEnumeration> heap_map {
   {"walk", HeapEnumeration::kWalk },
   {"toolhelp", HeapEnumeration::kToolhelp },
@@ -91,6 +97,8 @@ int main(int argc, char *argv[]) {
     .description(GetChoices<ScannerOptions>(scanners_map, "Scanners"));
   auto heap_transformer = CLI::Transformer(heap_map, CLI::ignore_case)
     .description(GetChoices<HeapEnumeration>(heap_map, "Heap enumeration"));
+  auto scope_transformer = CLI::Transformer(scope_map, CLI::ignore_case)
+    .description(GetChoices<ScopeOptions>(scope_map, "Scope"));
 
   // INPUT VARIABLES
   ActionOptions action_after{ActionOptions::kDoNothing};
@@ -103,6 +111,7 @@ int main(int argc, char *argv[]) {
   bool extended_search_enabled = false;
   string dump_path = "";
   bool timing = false;
+  ScopeOptions scope{ScopeOptions::kHeap};
   HeapEnumeration heap_enumeration{HeapEnumeration::kWalk};
 
   // KEY SCANNING
@@ -139,6 +148,13 @@ int main(int argc, char *argv[]) {
   "including heaps found by their header but absent from the PEB. toolhelp: the Toolhelp heap list and the committed "
   "regions of the reservation holding each heap's base and first block (the capture of earlier versions).")
     ->transform(heap_transformer);
+
+  scan_subcommand->add_option("--scope", scope,
+  "Memory the scanners run on. heap (default): the heaps (see --heap). private: every committed MEM_PRIVATE region "
+  "with a writable protection (PAGE_READWRITE, PAGE_WRITECOPY and their execute variants) except guard pages, "
+  "instead of the heaps (thread stacks and VirtualAlloc'd buffers included; image sections and mapped views not); "
+  "overrides --heap and -x.")
+    ->transform(scope_transformer);
 
   scan_subcommand->add_option("--scanners", scanners, "Scanners to extract keys with")
     ->required()
@@ -242,7 +258,8 @@ int main(int argc, char *argv[]) {
     scanner.AddScanners(sb.GetScanners());
 
     printf("Starting key scan\n");
-    auto keys = scanner.DoScan(extended_search_enabled ? HeapEnumeration::kExtended : heap_enumeration);
+    auto keys = scanner.DoScan(scope == ScopeOptions::kPrivate ? HeapEnumeration::kPrivate :
+                               extended_search_enabled ? HeapEnumeration::kExtended : heap_enumeration);
 
     t = NowMs();
     printf("All found keys: \n");
@@ -299,6 +316,7 @@ int main(int argc, char *argv[]) {
       {"bytes_copied", stats.bytes_copied},
     };
     if (offline) run["dump"] = dump_path;
+    run["scope"] = scope == ScopeOptions::kPrivate ? "private" : "heap";
     if (timing) {
       nlohmann::json scanner_ms = nlohmann::json::object(), scanner_keys = nlohmann::json::object();
       for (const auto& s : stats.scanners) {
