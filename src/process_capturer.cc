@@ -998,43 +998,89 @@ vector<ULONG_PTR> WalkList(const ProcessCapturer& process, ULONG_PTR head) {
   return out;
 }
 
+// _SEGMENT_HEAP, from the ntdll public symbols of Windows 10 22H2, 11 23H2 and 11 24H2 (System32 and SysWOW64):
+//   SegContexts[2]: x64 at 0x100 (Windows 10) or 0x140 (Windows 11 23H2, 24H2), 0xc0 bytes each;
+//                   x86 at 0x100 on all three builds, 0x80 bytes each.
+//   _HEAP_SEG_CONTEXT: SegmentMask +0, Heap +0x38 (x86 +0x24), SegmentListHead +0x48 (x86 +0x44).
+//   LargeAllocMetadata (_RTL_RB_TREE: Root +0, Min with the Encoded bit +ptr): 0x48 (x86 0x44).
+//   _HEAP_LARGE_ALLOC_DATA: TreeNode (Children[0] +0, Children[1] +ptr), VirtualAddress +3*ptr (low 16 bits:
+//   UnusedBytes).
+// The SegContexts offset is not taken from the build number: the walk uses the first candidate whose two
+// contexts point back to the heap, so a build with an unknown offset is reported instead of misread.
 #ifdef _WIN64
-// _SEGMENT_HEAP (x64): SegContexts[2] at 0x100, 0xc0 bytes each (SegmentMask +0, Heap +0x38, SegmentListHead
-// +0x48); LargeAllocMetadata (_RTL_RB_TREE: Root, Min with the Encoded bit) at 0x48; _HEAP_LARGE_ALLOC_DATA:
-// Left +0, Right +8, VirtualAddress +0x18 (low 16 bits: UnusedBytes).
-void WalkSegmentHeap(const ProcessCapturer& process, ULONG_PTR heap, Ranges& out, size_t& segments, size_t& large) {
-  for (int i = 0; i < 2; i++) {
-    ULONG_PTR ctx = heap + 0x100 + i * 0xC0, owner = 0, mask = 0;
-    if (!ReadRemote(process, ctx + 0x38, &owner) || owner != heap || !ReadRemote(process, ctx, &mask)) {
-      printf(" [!] Segment heap %p: unexpected SegContexts[%d]\n", (void*) heap, i);
-      continue;
-    }
-    for (ULONG_PTR segment : WalkList(process, ctx + 0x48)) {
-      AddCommitted(process, segment, segment + (~mask + 1), out);
-      segments++;
-    }
-  }
-  ULONG_PTR root = 0, min_node = 0;
-  if (!ReadRemote(process, heap + 0x48, &root) || !ReadRemote(process, heap + 0x50, &min_node) || !root) return;
-  if (min_node & 1) {
-    printf(" [!] Segment heap %p: encoded large-allocation tree not walked\n", (void*) heap);
-    return;
-  }
+constexpr ULONG_PTR kSegContextOffsets[] = {0x100, 0x140};
+constexpr ULONG_PTR kSegContextSize = 0xC0, kSegCtxHeap = 0x38, kSegCtxList = 0x48, kSegLargeAlloc = 0x48;
+#else
+constexpr ULONG_PTR kSegContextOffsets[] = {0x100, 0x140};
+constexpr ULONG_PTR kSegContextSize = 0x80, kSegCtxHeap = 0x24, kSegCtxList = 0x44, kSegLargeAlloc = 0x44;
+#endif
+constexpr ULONG_PTR kPtr = sizeof(ULONG_PTR);
+
+// True if `va` lies in a readable private region whose allocation starts at `va` (a VirtualAlloc'd block).
+bool IsAllocationBase(const ProcessCapturer& process, ULONG_PTR va) {
+  MEMORY_BASIC_INFORMATION mbi;
+  return va && process.QueryRegion(va, mbi) && reinterpret_cast<ULONG_PTR>(mbi.AllocationBase) == va &&
+         mbi.Type == MEM_PRIVATE;
+}
+
+// Large allocations of a segment heap: an _RTL_RB_TREE of _HEAP_LARGE_ALLOC_DATA. In an encoded tree the
+// root is stored XORed with the address of the tree and each child XORed with the address of its parent node.
+// A node counts only if its VirtualAddress is the base of a private allocation; returns false if no node does.
+bool WalkLargeAllocs(const ProcessCapturer& process, ULONG_PTR tree, bool encoded, Ranges& out, size_t& large) {
+  ULONG_PTR root = 0;
+  if (!ReadRemote(process, tree, &root) || !root) return true;  // no large allocation
+  if (encoded) root ^= tree;
   vector<ULONG_PTR> stack{root};
   set<ULONG_PTR> seen;
+  size_t valid = 0;
   while (!stack.empty() && seen.size() < kMaxListEntries) {
-    ULONG_PTR node = stack.back(), va = 0, left = 0, right = 0;
+    ULONG_PTR node = stack.back(), va = 0;
     stack.pop_back();
     if (!node || !seen.insert(node).second) continue;
-    if (ReadRemote(process, node + 0x18, &va)) {
-      AddReservation(process, va & ~static_cast<ULONG_PTR>(0xFFFF), out);
-      large++;
+    if (!ReadRemote(process, node + 3 * kPtr, &va)) continue;
+    va &= ~static_cast<ULONG_PTR>(0xFFFF);
+    if (!IsAllocationBase(process, va)) continue;
+    AddReservation(process, va, out);
+    large++;
+    valid++;
+    for (int i = 0; i < 2; i++) {
+      ULONG_PTR child = 0;
+      if (ReadRemote(process, node + i * kPtr, &child) && child) stack.push_back(encoded ? child ^ node : child);
     }
-    if (ReadRemote(process, node, &left)) stack.push_back(left);
-    if (ReadRemote(process, node + 8, &right)) stack.push_back(right);
   }
+  return valid > 0;
 }
-#endif
+
+void WalkSegmentHeap(const ProcessCapturer& process, ULONG_PTR heap, Ranges& out, size_t& segments, size_t& large) {
+  ULONG_PTR contexts = 0;
+  for (ULONG_PTR offset : kSegContextOffsets) {
+    bool ok = true;
+    for (int i = 0; i < 2 && ok; i++) {
+      ULONG_PTR owner = 0;
+      ok = ReadRemote(process, heap + offset + i * kSegContextSize + kSegCtxHeap, &owner) && owner == heap;
+    }
+    if (ok) {
+      contexts = heap + offset;
+      break;
+    }
+  }
+  if (!contexts) {
+    printf(" [!] Segment heap %p: SegContexts not found at a known offset\n", (void*) heap);
+  } else {
+    for (int i = 0; i < 2; i++) {
+      ULONG_PTR ctx = contexts + i * kSegContextSize, mask = 0;
+      if (!ReadRemote(process, ctx, &mask)) continue;
+      for (ULONG_PTR segment : WalkList(process, ctx + kSegCtxList)) {
+        AddCommitted(process, segment, segment + (~mask + 1), out);
+        segments++;
+      }
+    }
+  }
+  ULONG_PTR min_node = 0;
+  if (!ReadRemote(process, heap + kSegLargeAlloc + kPtr, &min_node)) return;
+  if (!WalkLargeAllocs(process, heap + kSegLargeAlloc, min_node & 1, out, large))
+    printf(" [!] Segment heap %p: large-allocation tree not readable\n", (void*) heap);
+}
 
 }  // namespace
 
@@ -1077,11 +1123,7 @@ ProgramResult ProcessCapturer::WalkHeapSearch(vector<HeapSegment>& heaps) {
     if (sig == kSegmentHeapSignatureValue) {
       segment_heaps++;
       AddReservation(*this, heap, ranges);
-#ifdef _WIN64
       WalkSegmentHeap(*this, heap, ranges, segments, large);
-#else
-      printf(" [!] Segment heap %p: 32-bit layout not walked, header reservation only\n", (void*) heap);
-#endif
       continue;
     }
     ULONG heap_sig = 0;
