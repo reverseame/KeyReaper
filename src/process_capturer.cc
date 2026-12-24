@@ -1004,7 +1004,7 @@ vector<ULONG_PTR> WalkList(const ProcessCapturer& process, ULONG_PTR head) {
 //   _HEAP_SEG_CONTEXT: SegmentMask +0, Heap +0x38 (x86 +0x24), SegmentListHead +0x48 (x86 +0x44).
 //   LargeAllocMetadata (_RTL_RB_TREE: Root +0, Min with the Encoded bit +ptr): 0x48 (x86 0x44).
 //   _HEAP_LARGE_ALLOC_DATA: TreeNode (Children[0] +0, Children[1] +ptr), VirtualAddress +3*ptr (low 16 bits:
-//   UnusedBytes).
+//   UnusedBytes), AllocatedPages in the bits 12 and up of the word at +4*ptr.
 // The SegContexts offset is not taken from the build number: the walk uses the first candidate whose two
 // contexts point back to the heap, so a build with an unknown offset is reported instead of misread.
 #ifdef _WIN64
@@ -1015,17 +1015,41 @@ constexpr ULONG_PTR kSegContextOffsets[] = {0x100, 0x140};
 constexpr ULONG_PTR kSegContextSize = 0x80, kSegCtxHeap = 0x24, kSegCtxList = 0x44, kSegLargeAlloc = 0x44;
 #endif
 constexpr ULONG_PTR kPtr = sizeof(ULONG_PTR);
+constexpr ULONG_PTR kPageSize = 0x1000;
 
-// True if `va` lies in a readable private region whose allocation starts at `va` (a VirtualAlloc'd block).
-bool IsAllocationBase(const ProcessCapturer& process, ULONG_PTR va) {
+// Address of SegContexts[0] of the segment heap at `heap` (the first candidate offset whose two contexts
+// point back to the heap), or 0.
+ULONG_PTR FindSegContexts(const ProcessCapturer& process, ULONG_PTR heap) {
+  for (ULONG_PTR offset : kSegContextOffsets) {
+    bool ok = true;
+    for (int i = 0; i < 2 && ok; i++) {
+      ULONG_PTR owner = 0;
+      ok = ReadRemote(process, heap + offset + i * kSegContextSize + kSegCtxHeap, &owner) && owner == heap;
+    }
+    if (ok) return heap + offset;
+  }
+  return 0;
+}
+
+// Committed, private, readable parts of [lo, hi) that belong to the allocation containing `lo`.
+void AddCommittedInAllocation(const ProcessCapturer& process, ULONG_PTR lo, ULONG_PTR hi, Ranges& out) {
   MEMORY_BASIC_INFORMATION mbi;
-  return va && process.QueryRegion(va, mbi) && reinterpret_cast<ULONG_PTR>(mbi.AllocationBase) == va &&
-         mbi.Type == MEM_PRIVATE;
+  if (!process.QueryRegion(lo, mbi)) return;
+  ULONG_PTR allocation = reinterpret_cast<ULONG_PTR>(mbi.AllocationBase);
+  for (ULONG_PTR va = lo; va < hi && process.QueryRegion(va, mbi) &&
+                          reinterpret_cast<ULONG_PTR>(mbi.AllocationBase) == allocation;) {
+    ULONG_PTR base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress), end = base + mbi.RegionSize;
+    if (Readable(mbi)) out.emplace_back(max(base, lo), min(end, hi));
+    va = end;
+  }
 }
 
 // Large allocations of a segment heap: an _RTL_RB_TREE of _HEAP_LARGE_ALLOC_DATA. In an encoded tree the
 // root is stored XORed with the address of the tree and each child XORed with the address of its parent node.
-// A node counts only if its VirtualAddress is the base of a private allocation; returns false if no node does.
+// A block need not start its allocation: the heap places it at an aligned address inside a larger reservation
+// whose head may hold heap metadata or a segment. A node counts if its VirtualAddress lies in readable private
+// memory and its AllocatedPages is not zero; the block's pages are taken within that allocation. Returns false
+// if no node counts.
 bool WalkLargeAllocs(const ProcessCapturer& process, ULONG_PTR tree, bool encoded, Ranges& out, size_t& large) {
   ULONG_PTR root = 0;
   if (!ReadRemote(process, tree, &root) || !root) return true;  // no large allocation
@@ -1034,13 +1058,15 @@ bool WalkLargeAllocs(const ProcessCapturer& process, ULONG_PTR tree, bool encode
   set<ULONG_PTR> seen;
   size_t valid = 0;
   while (!stack.empty() && seen.size() < kMaxListEntries) {
-    ULONG_PTR node = stack.back(), va = 0;
+    ULONG_PTR node = stack.back(), va = 0, bits = 0;
+    MEMORY_BASIC_INFORMATION mbi;
     stack.pop_back();
     if (!node || !seen.insert(node).second) continue;
-    if (!ReadRemote(process, node + 3 * kPtr, &va)) continue;
+    if (!ReadRemote(process, node + 3 * kPtr, &va) || !ReadRemote(process, node + 4 * kPtr, &bits)) continue;
     va &= ~static_cast<ULONG_PTR>(0xFFFF);
-    if (!IsAllocationBase(process, va)) continue;
-    AddReservation(process, va, out);
+    ULONG_PTR pages = bits >> 12;
+    if (!va || !pages || pages > (~va >> 12) || !process.QueryRegion(va, mbi) || !Readable(mbi)) continue;
+    AddCommittedInAllocation(process, va, va + pages * kPageSize, out);
     large++;
     valid++;
     for (int i = 0; i < 2; i++) {
@@ -1052,18 +1078,7 @@ bool WalkLargeAllocs(const ProcessCapturer& process, ULONG_PTR tree, bool encode
 }
 
 void WalkSegmentHeap(const ProcessCapturer& process, ULONG_PTR heap, Ranges& out, size_t& segments, size_t& large) {
-  ULONG_PTR contexts = 0;
-  for (ULONG_PTR offset : kSegContextOffsets) {
-    bool ok = true;
-    for (int i = 0; i < 2 && ok; i++) {
-      ULONG_PTR owner = 0;
-      ok = ReadRemote(process, heap + offset + i * kSegContextSize + kSegCtxHeap, &owner) && owner == heap;
-    }
-    if (ok) {
-      contexts = heap + offset;
-      break;
-    }
-  }
+  ULONG_PTR contexts = FindSegContexts(process, heap);
   if (!contexts) {
     printf(" [!] Segment heap %p: SegContexts not found at a known offset\n", (void*) heap);
   } else {
@@ -1090,8 +1105,10 @@ ProgramResult ProcessCapturer::WalkHeapSearch(vector<HeapSegment>& heaps) {
   auto res = CopyPEB(&peb);
   if (res.IsErr()) return res;
 
-  // Heaps: PEB.ProcessHeaps, plus every allocation base that starts with a heap header (on Windows 11 24H2
-  // PEB.ProcessHeaps does not list every heap of the process).
+  // Heaps: PEB.ProcessHeaps, plus every allocation base that starts with a heap header, plus every segment
+  // heap at a 64 KiB boundary inside a larger allocation whose segment contexts point back to it. On Windows
+  // 11 24H2 PEB.ProcessHeaps does not list every heap of the process, and a heap made by HeapCreate can lie in
+  // the reservation of the process heap.
   set<ULONG_PTR> from_peb, all;
   vector<ULONG_PTR> listed(peb.NumberOfHeaps);
   if (peb.NumberOfHeaps &&
@@ -1103,12 +1120,19 @@ ProgramResult ProcessCapturer::WalkHeapSearch(vector<HeapSegment>& heaps) {
     ULONG_PTR base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress), next = base + mbi.RegionSize;
     ULONG sig = 0, heap_sig = 0;
     ULONG_PTR owner = 0;
-    if (base == reinterpret_cast<ULONG_PTR>(mbi.AllocationBase) && Readable(mbi) &&
+    ULONG_PTR allocation = reinterpret_cast<ULONG_PTR>(mbi.AllocationBase);
+    if (base == allocation && Readable(mbi) &&
         ReadRemote(*this, base + kSegSignature, &sig) &&
         (sig == kSegmentHeapSignatureValue ||
          (sig == kSegmentSignatureValue && ReadRemote(*this, base + kSegHeap, &owner) && owner == base &&
           ReadRemote(*this, base + kHeapSignature, &heap_sig) && heap_sig == kHeapSignatureValue)))
       all.insert(base);
+    if (Readable(mbi)) {
+      ULONG_PTR c = max((base + 0xFFFF) & ~static_cast<ULONG_PTR>(0xFFFF), allocation + 0x10000);
+      for (; c < next; c += 0x10000)
+        if (ReadRemote(*this, c + kSegSignature, &sig) && sig == kSegmentHeapSignatureValue && FindSegContexts(*this, c))
+          all.insert(c);
+    }
     if (next <= va) break;
     va = next;
   }
