@@ -422,13 +422,11 @@ ProgramResult ProcessCapturer::ResumeProcess(bool force_resume) {
   // Errors will overwrite this variable. If there are not, the program will return this
   ProgramResult func_result = OkResult("All process' threads resumed");
 
+  // A failure on one thread does not stop the others from being resumed.
   for (auto thread_id : thread_list) {
 
     ProgramResult resume_result = ResumeSingleThread(thread_id);
-    if (resume_result.IsErr()) {
-      func_result = resume_result;
-      break;
-    }
+    if (resume_result.IsErr()) func_result = resume_result;
   }
 
   if (func_result.IsOk()) suspended_ = false;
@@ -493,19 +491,15 @@ error_handling::ProgramResult ProcessCapturer::ResumeSingleThread(DWORD th32Thre
   }
 
   // Errors will overwrite this variable. If there are not, the program will return this
-  ProgramResult func_result = OkResult("Thread successfully paused");
+  ProgramResult func_result = OkResult("Thread successfully resumed");
   
-  // Reduce the suspension count to zero
+  // Reduce the suspension count to zero. ResumeThread returns the count before the call, (DWORD) -1 on
+  // failure, and 0 for a thread that is not suspended (e.g. one created while the process was paused).
   printf("[%u] Reducing to zero the number of pauses\n", th32ThreadID_to_resume);
-  DWORD suspension_count;
-  do {
-    suspension_count = ResumeThread(thread_handle) - 1; // ResumeThread returns the PREVIOUS pause count
-    if (suspension_count == (DWORD) - 1) {
-      // TODO include exact number in error text with a formatter
-      func_result = ErrorResult(THREAD_RESUME_ERR_MSG);
-      break;
-    }
-  } while (suspension_count > 0);
+  DWORD previous_count = ResumeThread(thread_handle);
+  if (previous_count == 0) printf("[%u] Not suspended\n", th32ThreadID_to_resume);
+  while (previous_count != (DWORD) -1 && previous_count > 1) previous_count = ResumeThread(thread_handle);
+  if (previous_count == (DWORD) -1) func_result = ErrorResult(THREAD_RESUME_ERR_MSG);
 
   CloseHandle(thread_handle);
   return func_result;
