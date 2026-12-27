@@ -175,9 +175,9 @@ bool CheckX25519(const CurveDef& c, const vector<uint8_t>& v, const uint8_t* poi
   const Int one = f.FromBigEndian(&one_be, 1);
   // u = X / Z, the Montgomery factor cancels: u * Z = X.
   if (!f.Equal(f.Mul(U, Z), f.Mul(X, one))) return false;
+  // The private key as X25519 uses it (k = 8 v, already clamped), in the RFC 7748 encoding: little endian.
   out->curve = c.curve;
-  out->key.assign(32 - min<size_t>(v.size(), 32), 0);
-  out->key.insert(out->key.end(), v.begin(), v.end());
+  out->key.assign(k.rbegin(), k.rend());
   out->x.assign(u.begin(), u.end());
   out->y.clear();
   return true;

@@ -28,8 +28,10 @@ const char* CurveName(Curve curve);
 /** A private key whose public point equals the one stored in its key object. */
 struct Confirmed {
   Curve curve;
-  std::vector<uint8_t> key;  // private key, big endian, padded to the curve's scalar length
-  std::vector<uint8_t> x;    // public point: affine x and y, big endian (X25519: u)
+  // Private key: big endian, padded to the curve's scalar length; X25519: the scalar as used (8 times the
+  // stored value), 32 bytes in the RFC 7748 encoding (little endian).
+  std::vector<uint8_t> key;
+  std::vector<uint8_t> x;    // public point: affine x and y, big endian (X25519: u, little endian)
   std::vector<uint8_t> y;
 };
 

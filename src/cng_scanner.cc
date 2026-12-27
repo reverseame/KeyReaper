@@ -279,7 +279,9 @@ void ExtractEcc(ULONG_PTR handle, ULONG_PTR object, const vector<BYTE>& obj, con
     keys.insert(make_shared<CNGKey>(AsymmetricAlgorithm(alg), c.key, handle, h.tag, h.type, move(components), true,
                                     map<string, string>{ { "curve", ecc::CurveName(c.curve) },
                                                          { "check", "public point" },
-                                                         { "source", source } }));
+                                                         { "source", source },
+                                                         { "byte_order", c.curve == ecc::Curve::kX25519
+                                                                         ? "little (RFC 7748)" : "big" } }));
   };
 
   // Field path. A null piPrivateKey next to a public point is a public-only key (e.g. an imported peer key).
