@@ -14,7 +14,9 @@
  */
 
 #include "aes.h"
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 using namespace std;
 
@@ -252,9 +254,49 @@ void expand_key_256(unsigned char *in) {
   }
 }
 
+namespace {
+
+uint32_t load32(const unsigned char *p) {
+  uint32_t v;
+  memcpy(&v, p, sizeof v);
+  return v;
+}
+
+/* S-box applied to each byte of a word (the word's bytes in memory order, as loaded by load32). */
+uint32_t sub_word(uint32_t w) {
+  static const struct table {
+    unsigned char s[256];
+    table() { for (int i = 0; i < 256; i++) s[i] = sbox(static_cast<unsigned char>(i)); }
+  } t;
+  return t.s[w & 0xFF] | (uint32_t) t.s[(w >> 8) & 0xFF] << 8 | (uint32_t) t.s[(w >> 16) & 0xFF] << 16 |
+         (uint32_t) t.s[w >> 24] << 24;
+}
+
+/* True when the kssize bytes at p are the expanded schedule of their first nk words: every word k >= nk follows
+ * from the words before it (FIPS-197 key expansion). Equivalent to expanding the first nk words and comparing the
+ * whole schedule, but stops at the first word that does not follow. */
+bool is_schedule(const unsigned char *p, unsigned nk, unsigned words) {
+  /* Cheapest test first: word nk + 1 is word 1 xor word nk, no S-box. */
+  if (load32(p + 4 * (nk + 1)) != (load32(p + 4) ^ load32(p + 4 * nk))) return false;
+  unsigned char rcon = 1;
+  for (unsigned k = nk; k < words; k++) {
+    uint32_t t = load32(p + 4 * (k - 1));
+    if (k % nk == 0) {
+      /* RotWord moves the first byte to the end: in a little-endian load that is a right rotation. */
+      t = sub_word((t >> 8) | (t << 24)) ^ rcon;
+      rcon = gmul(rcon, 2);
+    } else if (nk > 6 && k % nk == 4) {
+      t = sub_word(t);
+    }
+    if (load32(p + 4 * k) != (load32(p + 4 * (k - nk)) ^ t)) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 vector<vector<BYTE>> aes_search(interrogate_context *ctx, unsigned char *buffer)  {
   auto found_keys = vector<vector<BYTE>>();
-	unsigned int i;
 
 	/* Set key schedule sizes */
 	unsigned int kssize = 176;
@@ -263,28 +305,18 @@ vector<vector<BYTE>> aes_search(interrogate_context *ctx, unsigned char *buffer)
 	} else if (ctx->keysize == 256) {
 		kssize = 240;
 	}
+	const unsigned nk = ctx->keysize / 32, words = kssize / 4;
 
-	unsigned char* ks = (unsigned char*) malloc(kssize * sizeof(unsigned char));
-
-	for (i = ctx->from; i < ctx->filelen - kssize; i++) {
-		/* Copy a chunk of data from buffer, expand it using AES key
-		 * schedule routines */
-		ks = (unsigned char*) memcpy(ks, &buffer[i], kssize);
-		if ((ctx->keysize == 128))
-			expand_key(ks);
-		else if ((ctx->keysize == 192))
-			expand_key_192(ks);
-		else
-			expand_key_256(ks);
-		/* Compare expanded key schedule to the data proceeding the chunk */
-		if (memcmp(ks, &buffer[i], kssize) == 0) {
+	/* Same offsets as the original search (i < filelen - kssize), without its unsigned wrap-around when the
+	 * buffer is shorter than a schedule. Each offset is tested in place instead of copying and expanding the
+	 * key, which made this search more than 99% of the scan time on large processes. */
+	if (ctx->filelen <= kssize) return found_keys;
+	for (unsigned int i = ctx->from; i < ctx->filelen - kssize; i++) {
+		if (is_schedule(&buffer[i], nk, words)) {
 			ctx->count++;
-      auto key = vector<BYTE>(ctx->keysize/8, 0);
-      memcpy(key.data(), ks, key.size());
-      found_keys.push_back(key);
+			found_keys.emplace_back(&buffer[i], &buffer[i] + ctx->keysize / 8);
 		}
 	}
-  // if (ctx->count == 0) printf("Did not find any keys\n");
 
   return found_keys;
 }
