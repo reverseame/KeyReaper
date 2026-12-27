@@ -269,6 +269,7 @@ void ExtractEcc(ULONG_PTR handle, ULONG_PTR object, const vector<BYTE>& obj, con
     return false;
   };
   auto emit = [&](const ecc::Confirmed& c, const char* source) {
+    if (ecc::IsCurveConstant(c.key)) return;
     map<string, vector<BYTE>> components{ { "d", c.key } };
     if (c.curve == ecc::Curve::kX25519) {
       components["u"] = c.x;
@@ -313,6 +314,7 @@ void ExtractEcc(ULONG_PTR handle, ULONG_PTR object, const vector<BYTE>& obj, con
   vector<shared_ptr<Key>> rejected;
   for (const auto& [va, i] : ReachableInts(object, obj, heap, info, capturer)) {
     if (want ? i.be.size() > want || i.be.size() + 4 < want : i.be.size() > 66) continue;
+    if (ecc::IsCurveConstant(i.be)) continue;
     ecc::Confirmed c;
     if (!public_only) {
       for (ULONG_PTR point : points) {
@@ -339,6 +341,7 @@ void ExtractSecret(ULONG_PTR handle, const vector<BYTE>& obj, const cng::ObjectH
   if (h.size < 2 * kPtr || off + len > obj.size()) return;
   vector<BYTE> secret(obj.begin() + off, obj.begin() + off + len);
   reverse(secret.begin(), secret.end());
+  if (ecc::IsCurveConstant(secret)) return;
   keys.insert(make_shared<CNGKey>(CipherAlgorithm::kSecret, secret, handle, h.tag, h.type,
                                   map<string, vector<BYTE>>{}, false));
 }

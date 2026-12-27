@@ -46,6 +46,13 @@ size_t PointSize(Curve curve, size_t header, size_t digit_bytes);
 bool CheckKey(Curve curve, const std::vector<uint8_t>& stored, const uint8_t* point, size_t point_size,
               size_t header, size_t digit_bytes, Confirmed* out);
 
+/**
+ * True when the big-endian integer `value` (leading zeros allowed) is a parameter of a supported curve: p, n,
+ * a, b and the generator's coordinates of P-256, P-384 and P-521, and p, the order, A and the base point
+ * (u, v) of Curve25519. SymCrypt keeps them in integers next to the keys, so they are never reported.
+ */
+bool IsCurveConstant(const std::vector<uint8_t>& value);
+
 }  // namespace ecc
 
 #endif  // ECC_CHECK_H
