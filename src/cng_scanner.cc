@@ -178,23 +178,44 @@ void ExtractSymmetric(ULONG_PTR handle, const vector<BYTE>& obj, const cng::Obje
   keys.insert(make_shared<CNGKey>(SymmetricAlgorithm(h.type & 0xFFFF), key, handle, h.tag, h.type));
 }
 
-void ExtractRsa(ULONG_PTR handle, const map<ULONG_PTR, SymInt>& ints, const cng::ObjectHeader& h, KeySet& keys) {
-  // SymCrypt keeps the modulus next to the primes, so the primes are the two integers of equal length
-  // whose product is another reachable integer. This is pure arithmetic: the earlier check (import the
+// The object's own modulus: the first SymCrypt integer of the block behind its key-data pointer. Empty when
+// the pointer or the block cannot be read or holds no integer.
+vector<BYTE> OwnModulus(const vector<BYTE>& obj, const unsigned char* heap, const HeapSegment& info,
+                        ProcessCapturer& capturer) {
+  ULONG_PTR key_data = Get<ULONG_PTR>(obj, cng::kRsaKeyDataOffset);
+  if (key_data < 0x10000) return {};
+  vector<BYTE> block = Read(key_data, kBlockRead, heap, info, capturer);
+  map<ULONG_PTR, SymInt> ints;
+  CollectInts(block, key_data, ints);
+  if (ints.empty()) return {};
+  return ints.begin()->second.be;
+}
+
+void ExtractRsa(ULONG_PTR handle, const vector<BYTE>& obj, const map<ULONG_PTR, SymInt>& ints,
+                const cng::ObjectHeader& h, const unsigned char* heap, const HeapSegment& info,
+                ProcessCapturer& capturer, KeySet& keys) {
+  // The primes are the two reachable integers of equal length whose product is the object's own modulus.
+  // The walk over the reachable integers also reaches the integers of other keys (it reads past the object
+  // and 0x800 bytes behind every pointer), so a pair is accepted only for the modulus of this object: earlier
+  // versions accepted any pair whose product was some reachable integer, and returned another key's pair
+  // when that key's integers lay at lower addresses. This is pure arithmetic: an earlier check (import the
   // pair into CNG and do a round trip) coincided with intermittent crashes of the scanner on Win10 x64.
-  vector<const SymInt*> v;
-  set<vector<BYTE>> values;
-  for (const auto& [va, i] : ints) {
-    v.push_back(&i);
-    values.insert(i.be);
+  vector<BYTE> n = OwnModulus(obj, heap, info, capturer);
+  if (n.empty()) {
+    printf(" [!] CNG RSA key at 0x%p: no modulus behind the key-data pointer (%zu integers reachable)\n",
+           (void*) handle, ints.size());
+    return;
   }
+  vector<const SymInt*> v;
+  for (const auto& [va, i] : ints) v.push_back(&i);
   for (size_t a = 0; a < v.size(); a++) {
     for (size_t b = a + 1; b < v.size(); b++) {
       const auto& p = v[a]->be;
       const auto& q = v[b]->be;
-      if (p.size() < 32 || p.size() != q.size()) continue;
-      vector<BYTE> n = Multiply(p, q);
-      if (!values.count(n)) continue;
+      // A product of two k-byte integers has 2k - 1 or 2k bytes.
+      if (p.size() < 32 || p.size() != q.size() || (2 * p.size() != n.size() && 2 * p.size() - 1 != n.size()))
+        continue;
+      if (Multiply(p, q) != n) continue;
       vector<BYTE> pq(p);
       pq.insert(pq.end(), q.begin(), q.end());
       keys.insert(make_shared<CNGKey>(CipherAlgorithm::kRSA, pq, handle, h.tag, h.type,
@@ -247,7 +268,8 @@ bool ExtractObject(ULONG_PTR handle, ULONG_PTR object, const unsigned char* heap
   vector<BYTE> obj = Read(object, min<size_t>(h.size + 0x80, kMaxObjectRead), heap, info, capturer);
   if (obj.empty()) return false;
   if (symmetric) ExtractSymmetric(handle, obj, h, keys);
-  else if (h.tag == cng::kRsaKeyTag) ExtractRsa(handle, ReachableInts(object, obj, heap, info, capturer), h, keys);
+  else if (h.tag == cng::kRsaKeyTag)
+    ExtractRsa(handle, obj, ReachableInts(object, obj, heap, info, capturer), h, heap, info, capturer, keys);
   else if (h.tag == cng::kEccKeyTag) ExtractEcc(handle, ReachableInts(object, obj, heap, info, capturer), h, keys);
   else ExtractSecret(handle, obj, h, keys);
   return true;

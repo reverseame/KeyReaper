@@ -12,6 +12,8 @@
  *  object      {DWORD size, DWORD tag 'MS??', DWORD type = interface << 16 | algorithm, ...}
  *    'MSSK' symmetric: DWORD key length at +0x38, raw key at +0x3c
  *    'MSRK' RSA, 'MSKY' ECC: private values live in SymCrypt integers reachable through pointers
+ *    'MSRK' +0x20 (x64) / +0x18 (x86): pointer to the key data, a block that starts with the key's own modulus
+ *      (the first SymCrypt integer behind the pointer, at +0x120 on x64 and +0xd0 on x86)
  *    'MSEC' secret agreement: raw secret (little endian) ends the object, at size - 2 * sizeof(PVOID)
  *  SymCrypt integer {DWORD 0x67490000, DWORD nDigits, DWORD cbSize, ...} header of 0x20 (x64) or
  *    0x10 (x86) bytes, followed by the value in little endian (nDigits * digit size bytes).
@@ -37,6 +39,8 @@ constexpr DWORD kSymmetricKeyMaxLength = 64;
 constexpr DWORD kCipherInterface = 1;           // BCRYPT_CIPHER_INTERFACE
 constexpr DWORD kAsymmetricInterface = 3;       // BCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE
 constexpr DWORD kSecretInterface = 4;           // BCRYPT_SECRET_AGREEMENT_INTERFACE
+
+constexpr DWORD kRsaKeyDataOffset = sizeof(void*) == 8 ? 0x20 : 0x18;
 
 constexpr DWORD kSymCryptIntType = 0x67490000;
 constexpr DWORD kSymCryptIntHeader = sizeof(void*) == 8 ? 0x20 : 0x10;
