@@ -20,8 +20,9 @@ using HeapSegment = process_manipulation::HeapSegment;
 
 namespace key_scanner {
 
-void ScannerBuilder::AddCryptoAPIScan() {
+void ScannerBuilder::AddCryptoAPIScan(bool export_keys) {
   do_crapi_structure_scan_ = true;
+  crapi_export_keys_ = export_keys;
 }
 
 void ScannerBuilder::AddRoundKeyScan() {
@@ -40,8 +41,7 @@ ScannerVector ScannerBuilder::GetScanners() {
   // Structural scanners first: duplicates are dropped on insertion, so the key keeps the richer
   // record (handle, algorithm, components) instead of the bare one from the round-key search.
   if (do_crapi_structure_scan_) {
-    CryptoAPIScan s = CryptoAPIScan();
-    strategies->push_back(make_unique<CryptoAPIScan>(s));
+    strategies->push_back(make_unique<CryptoAPIScan>(crapi_export_keys_));
   }
 
   if (do_cng_scan_) {
@@ -278,7 +278,21 @@ const BYTE* FetchRemote(ULONG_PTR va, size_t size, const unsigned char* input_bu
   return copy.data();
 }
 
-unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> ExtractKeys(unordered_set<HCRYPTKEY>& key_handles, unsigned char* input_buffer, HeapSegment heap_info, ProcessCapturer& capturer, cryptoapi::CryptoAPIProvider provider) {
+// RSA and DSS keys of a handle: through the exporter DLL when `export_keys` is set (it injects into the target),
+// otherwise only reported. The CNG scanner reads the private RSA keys of rsaenh from the MSRK objects rsaenh keeps.
+void ExtractAsymmetric(HCRYPTKEY key_handle, cryptoapi::CryptoAPIProvider provider, bool export_keys,
+                       unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction>& key_set,
+                       ProcessCapturer& capturer) {
+  if (!export_keys) {
+    printf(" [i] HCRYPTKEY 0x%p: %s key not exported (exporter off, see --capi-export)\n", (void*) key_handle,
+           provider == cryptoapi::kDssEnh ? "DSS" : "RSA");
+    return;
+  }
+  ExtractRemoteKey(key_handle, PRIVATEKEYBLOB, provider, key_set, capturer);
+  ExtractRemoteKey(key_handle, PUBLICKEYBLOB, provider, key_set, capturer);
+}
+
+unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> ExtractKeys(unordered_set<HCRYPTKEY>& key_handles, unsigned char* input_buffer, HeapSegment heap_info, ProcessCapturer& capturer, cryptoapi::CryptoAPIProvider provider, bool export_keys) {
   auto found_keys = unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction>();
   ULONG_PTR magic_constant;
   if (provider == cryptoapi::kDssEnh) magic_constant = DSSENH_CONSTANT;
@@ -310,8 +324,7 @@ unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Extra
 
     // DSSENH
     if (provider == cryptoapi::CryptoAPIProvider::kDssEnh) {
-      ExtractRemoteKey(key_handle, PRIVATEKEYBLOB, provider, found_keys, capturer);
-      ExtractRemoteKey(key_handle, PUBLICKEYBLOB, provider, found_keys, capturer);
+      ExtractAsymmetric(key_handle, provider, export_keys, found_keys, capturer);
     
     // RSAENH
     } else if (provider == cryptoapi::CryptoAPIProvider::kRsaEnh) {
@@ -329,8 +342,7 @@ unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Extra
         continue;
       }
       if ( alg == CALG_RSA_KEYX || alg == CALG_RSA_SIGN ) { // If asymmetric
-        ExtractRemoteKey(key_handle, PRIVATEKEYBLOB, provider, found_keys, capturer);
-        ExtractRemoteKey(key_handle, PUBLICKEYBLOB, provider, found_keys, capturer);
+        ExtractAsymmetric(key_handle, provider, export_keys, found_keys, capturer);
   
       } else { // symmetric algorithms
         uint32_t key_size = key_data_struct->key_size;
@@ -393,7 +405,7 @@ unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Crypt
     
     if (rsaenh_key_handles.size() != 0) {
       printf(" [i] %u RSAENH key handles found\n", rsaenh_key_handles.size());
-      auto rsaenh_keys = ExtractKeys(rsaenh_key_handles, input_buffer, heap_info, capturer, cryptoapi::CryptoAPIProvider::kRsaEnh);
+      auto rsaenh_keys = ExtractKeys(rsaenh_key_handles, input_buffer, heap_info, capturer, cryptoapi::CryptoAPIProvider::kRsaEnh, export_keys_);
       found_keys.insert(rsaenh_keys.begin(), rsaenh_keys.end());
     } else printf(" [!] No matches for RSAENH keys\n");
 
@@ -403,7 +415,7 @@ unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Crypt
 
     if (dssenh_key_handles.size() != 0) {
       printf(" [i] %u DSSENH key handles found\n", dssenh_key_handles.size());
-      auto dss_keys = ExtractKeys(dssenh_key_handles, input_buffer, heap_info, capturer, cryptoapi::CryptoAPIProvider::kDssEnh);
+      auto dss_keys = ExtractKeys(dssenh_key_handles, input_buffer, heap_info, capturer, cryptoapi::CryptoAPIProvider::kDssEnh, export_keys_);
       found_keys.insert(dss_keys.begin(), dss_keys.end());   
     } else printf(" [!] No matches for DSSENH keys\n");
     

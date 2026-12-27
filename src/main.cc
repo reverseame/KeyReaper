@@ -112,6 +112,7 @@ int main(int argc, char *argv[]) {
   string dump_path = "";
   bool timing = false;
   bool ecc_unconfirmed = false;
+  bool capi_export = false;
   ScopeOptions scope{ScopeOptions::kHeap};
   HeapEnumeration heap_enumeration{HeapEnumeration::kWalk};
 
@@ -169,6 +170,14 @@ int main(int argc, char *argv[]) {
   "export, after action (resume) and total, plus the bytes copied. Printed at the end and, with -o, written to the JSON, "
   "which becomes {\"keys\": [...], \"run\": {...}}; with --timing the JSON is written after the after action, "
   "and also when no key was found.");
+
+  scan_subcommand->add_flag("--capi-export", capi_export,
+  "Live scans: export CryptoAPI RSA and DSS keys by injecting injectable_server_<arch>.dll into the target and calling "
+  "CryptExportKey there (off by default). The injection allocates memory and runs a thread in the target, and the "
+  "DLL loads only if the target finds the Visual C++ runtime it imports (MSVCP140, VCRUNTIME140). Without this option "
+  "nothing is injected: RSA private keys of rsaenh are read by the cng scanner from the key objects rsaenh keeps, "
+  "DSS keys are not recovered. Not allowed with --dump (nothing can be exported from a dump).")
+    ->excludes(dump_option);
 
   scan_subcommand->add_flag("--ecc-unconfirmed", ecc_unconfirmed,
   "Diagnostic (off by default): also list the elliptic-curve candidates of the CNG scanner whose public point does "
@@ -259,7 +268,7 @@ int main(int argc, char *argv[]) {
 
     auto sb = ScannerBuilder();
     for (auto scanner : scanners) {
-      if (scanner == ScannerOptions::kCryptoAPIScan) sb.AddCryptoAPIScan();
+      if (scanner == ScannerOptions::kCryptoAPIScan) sb.AddCryptoAPIScan(capi_export);
       else if (scanner == ScannerOptions::kAESRoundKeyScan) sb.AddRoundKeyScan();
       else if (scanner == ScannerOptions::kCNGScan) sb.AddCNGScan(unconfirmed_ecc);
     }

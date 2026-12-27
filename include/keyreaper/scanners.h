@@ -28,7 +28,11 @@ class ScanStrategy {
 
 class CryptoAPIScan : public ScanStrategy {
  public:
-  CryptoAPIScan() = default;
+  /**
+   * `export_keys`: export RSA and DSS keys by injecting the exporter DLL into the target and calling
+   * CryptExportKey there (live scans only). Off by default: the injection runs code in the target and changes it.
+   */
+  explicit CryptoAPIScan(bool export_keys = false) : export_keys_(export_keys) {};
   std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Scan(unsigned char* input_buffer, process_manipulation::HeapSegment heap_info, process_manipulation::ProcessCapturer& capturer) const override;
 
   static void InitializeCryptoAPI();
@@ -41,6 +45,7 @@ class CryptoAPIScan : public ScanStrategy {
   std::string GetId() const override { return "crapi"; };
 
  private:
+  bool export_keys_;
   static bool cryptoapi_functions_initialized;
   static std::vector<uintptr_t> rsaenh_functions;
   static std::vector<uintptr_t> dssenh_functions;
@@ -96,7 +101,7 @@ class ScannerBuilder {
  public:
   ScannerBuilder() = default;
 
-  void AddCryptoAPIScan();
+  void AddCryptoAPIScan(bool export_keys = false);
   void AddRoundKeyScan();
   void AddCNGScan(std::shared_ptr<KeySet> unconfirmed_ecc = nullptr);
 
@@ -104,6 +109,7 @@ class ScannerBuilder {
 
  private:
   bool do_crapi_structure_scan_ = false;
+  bool crapi_export_keys_ = false;
   bool do_round_key_scan_ = false;
   bool do_cng_scan_ = false;
   std::shared_ptr<KeySet> unconfirmed_ecc_;
