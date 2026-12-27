@@ -96,6 +96,24 @@ include_directories(${TITAN_ENGINE_DIR})
 
 set(EXECUTABLE_NAME "KeyReaper")
 
+# Commit of the sources, for --version and the run record: the first line of the file COMMIT when present (the
+# build scripts write it, since they build from a copy without .git), otherwise git rev-parse HEAD.
+set(KR_COMMIT "unknown")
+if(EXISTS "${CMAKE_SOURCE_DIR}/COMMIT")
+    file(STRINGS "${CMAKE_SOURCE_DIR}/COMMIT" KR_COMMIT LIMIT_COUNT 1)
+else()
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+        execute_process(COMMAND ${GIT_EXECUTABLE} rev-parse HEAD WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+                        OUTPUT_VARIABLE KR_COMMIT_GIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET
+                        RESULT_VARIABLE KR_COMMIT_RC)
+        if(KR_COMMIT_RC EQUAL 0 AND KR_COMMIT_GIT)
+            set(KR_COMMIT "${KR_COMMIT_GIT}")
+        endif()
+    endif()
+endif()
+message(STATUS "KeyReaper commit: ${KR_COMMIT}")
+
 # Set version number
 configure_file(
     ${SOURCE_BASE_DIR}/main.cc

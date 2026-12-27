@@ -88,7 +88,7 @@ int main(int argc, char *argv[]) {
   const double main_start = NowMs();
   CLI::App app("@PROGRAM_NAME@: cryptographic key recovery for live processes");
 
-  app.set_version_flag("-v,--version", "@PROGRAM_NAME@ version @PROJECT_VERSION@");
+  app.set_version_flag("-v,--version", "@PROGRAM_NAME@ version @PROJECT_VERSION@, commit @KR_COMMIT@");
 
   // CUSTOM PARSERS
   auto actions_transformer = CLI::Transformer(actions_map, CLI::ignore_case)
@@ -216,6 +216,7 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
+  cout << "[i] @PROGRAM_NAME@ @PROJECT_VERSION@, commit @KR_COMMIT@" << endl;
   if (offline) cout << "[i] Offline input: " << dump_path << endl;
   else cout << "[i] Capturing PID: " << pid << endl;
   double t = NowMs();
@@ -332,6 +333,8 @@ int main(int argc, char *argv[]) {
   if (scan_subcommand->parsed() && (offline || timing || ecc_unconfirmed)) {
     const ScanStats& stats = scanner.GetScanStats();
     nlohmann::json run = {
+      {"version", "@PROJECT_VERSION@"},
+      {"commit", "@KR_COMMIT@"},
       {"mode", offline ? "offline" : "live"},
       {"pid", scanner.GetPid()},
       {"ranges", stats.ranges},

@@ -1,5 +1,7 @@
 # Compile folder
 build/
+# Commit of a source copy without .git (written by build scripts, read by CMakeLists.txt)
+/COMMIT
 
 # Prerequisites
 *.d
