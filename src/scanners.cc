@@ -28,8 +28,9 @@ void ScannerBuilder::AddRoundKeyScan() {
   do_round_key_scan_ = true;
 }
 
-void ScannerBuilder::AddCNGScan() {
+void ScannerBuilder::AddCNGScan(shared_ptr<KeySet> unconfirmed_ecc) {
   do_cng_scan_ = true;
+  unconfirmed_ecc_ = move(unconfirmed_ecc);
 }
 
 ScannerVector ScannerBuilder::GetScanners() {
@@ -44,7 +45,7 @@ ScannerVector ScannerBuilder::GetScanners() {
   }
 
   if (do_cng_scan_) {
-    strategies->push_back(make_unique<CNGScan>());
+    strategies->push_back(make_unique<CNGScan>(unconfirmed_ecc_));
   }
 
   if (do_round_key_scan_) {

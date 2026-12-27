@@ -5,6 +5,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstddef>
 #include <memory>
 #include <vector>
@@ -138,6 +139,9 @@ class Key {
   std::unique_ptr<std::vector<unsigned char>> key_;
 };
 
+/** Keys deduplicated by algorithm and value (the first record of a value is kept). */
+using KeySet = std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction>;
+
 class CryptoAPIKey : public Key {
  public:
   CryptoAPIKey(ALG_ID alg, DWORD key_size, unsigned char* key, HCRYPTKEY oringial_handle);
@@ -162,14 +166,16 @@ class CryptoAPIKey : public Key {
  * Key recovered from a CNG (BCrypt) key object. `key` holds the primary secret (symmetric key, ECC
  * private scalar, raw agreed secret, or p || q for RSA); `components` holds named big-endian values
  * (e.g. "p", "q", "n" for RSA). `validated` is false when the scanner could not check the material.
+ * `info` holds further text fields of the JSON record (e.g. "curve").
  */
 class CNGKey : public Key {
  public:
   CNGKey(CipherAlgorithm algorithm, std::vector<unsigned char> key, ULONG_PTR handle, DWORD object_tag,
          DWORD object_type, std::map<std::string, std::vector<unsigned char>> components = {},
-         bool validated = true)
+         bool validated = true, std::map<std::string, std::string> info = {})
       : Key(static_cast<DWORD>(key.size()), algorithm, key.data()), handle_(handle), object_tag_(object_tag),
-        object_type_(object_type), components_(std::move(components)), validated_(validated) {};
+        object_type_(object_type), components_(std::move(components)), validated_(validated),
+        info_(std::move(info)) {};
 
   nlohmann::json GetKeyAsJSON() const override;
 
@@ -179,6 +185,7 @@ class CNGKey : public Key {
   DWORD object_type_;
   std::map<std::string, std::vector<unsigned char>> components_;
   bool validated_;
+  std::map<std::string, std::string> info_;
 };
 
 class CrAPIKeyWrapper {

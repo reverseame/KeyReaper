@@ -14,6 +14,9 @@
  *    'MSRK' RSA, 'MSKY' ECC: private values live in SymCrypt integers reachable through pointers
  *    'MSRK' +0x20 (x64) / +0x18 (x86): pointer to the key data, a block that starts with the key's own modulus
  *      (the first SymCrypt integer behind the pointer, at +0x120 on x64 and +0xd0 on x86)
+ *    'MSKY' +0x18 (x64) / +0x10 (x86): pointer to the SYMCRYPT_ECKEY, whose poPublicKey (SYMCRYPT_ECPOINT)
+ *      and piPrivateKey (SymCrypt integer) are at +0x10/+0x18 (x64), +0x08/+0x0C (x86, SymCrypt before commit
+ *      317e785: Windows 10 22H2, 11 23H2) or +0x0C/+0x10 (x86, after it: Windows 11 24H2)
  *    'MSEC' secret agreement: raw secret (little endian) ends the object, at size - 2 * sizeof(PVOID)
  *  SymCrypt integer {DWORD 0x67490000, DWORD nDigits, DWORD cbSize, ...} header of 0x20 (x64) or
  *    0x10 (x86) bytes, followed by the value in little endian (nDigits * digit size bytes).
@@ -42,8 +45,21 @@ constexpr DWORD kSecretInterface = 4;           // BCRYPT_SECRET_AGREEMENT_INTER
 
 constexpr DWORD kRsaKeyDataOffset = sizeof(void*) == 8 ? 0x20 : 0x18;
 
+constexpr DWORD kEcKeyOffset = sizeof(void*) == 8 ? 0x18 : 0x10;
+struct EcKeyLayout {
+  DWORD public_key;   // poPublicKey in SYMCRYPT_ECKEY
+  DWORD private_key;  // piPrivateKey
+};
+#ifdef _WIN64
+constexpr EcKeyLayout kEcKeyLayouts[] = { { 0x10, 0x18 } };
+#else
+constexpr EcKeyLayout kEcKeyLayouts[] = { { 0x08, 0x0C }, { 0x0C, 0x10 } };
+#endif
+
 constexpr DWORD kSymCryptIntType = 0x67490000;
 constexpr DWORD kSymCryptIntHeader = sizeof(void*) == 8 ? 0x20 : 0x10;
+// SymCrypt digit: field elements (curve point coordinates) are multiples of it.
+constexpr DWORD kSymCryptDigitBytes = sizeof(void*) == 8 ? 64 : 16;
 
 #pragma pack(push, 1)
 struct ObjectHeader {

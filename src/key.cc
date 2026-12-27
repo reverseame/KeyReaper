@@ -289,6 +289,7 @@ nlohmann::json CNGKey::GetKeyAsJSON() const {
     {"validated", validated_},
     {"components", components}
   };
+  for (const auto& [name, value] : info_) json_data[GetKeyAsString()][name] = value;
   return json_data;
 }
 

@@ -50,11 +50,18 @@ class CryptoAPIScan : public ScanStrategy {
 
 class CNGScan : public ScanStrategy {
  public:
-  CNGScan() = default;
+  /**
+   * `unconfirmed`: when not null, the elliptic-curve candidates whose public point does not match their key
+   * object are added to it (a diagnostic list, not keys).
+   */
+  explicit CNGScan(std::shared_ptr<KeySet> unconfirmed = nullptr) : unconfirmed_(std::move(unconfirmed)) {};
   std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Scan(unsigned char* input_buffer, process_manipulation::HeapSegment heap_info, process_manipulation::ProcessCapturer& capturer) const override;
 
   std::string GetName() const override { return "CNG Key Scanner"; };
   std::string GetId() const override { return "cng"; };
+
+ private:
+  std::shared_ptr<KeySet> unconfirmed_;
 };
 
 class RoundKeyScan : public ScanStrategy {
@@ -91,7 +98,7 @@ class ScannerBuilder {
 
   void AddCryptoAPIScan();
   void AddRoundKeyScan();
-  void AddCNGScan();
+  void AddCNGScan(std::shared_ptr<KeySet> unconfirmed_ecc = nullptr);
 
   ScannerVector GetScanners();
 
@@ -99,6 +106,7 @@ class ScannerBuilder {
   bool do_crapi_structure_scan_ = false;
   bool do_round_key_scan_ = false;
   bool do_cng_scan_ = false;
+  std::shared_ptr<KeySet> unconfirmed_ecc_;
 };
 
 } // namespace key_scanner

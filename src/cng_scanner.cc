@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "cng.h"
+#include "ecc_check.h"
 #include "key.h"
 #include "process_capturer.h"
 #include "scanners.h"
@@ -26,8 +27,6 @@ constexpr size_t kMaxObjectRead = 0x1000;   // bytes read from a key object
 constexpr size_t kBlockRead = 0x800;        // bytes read behind each followed pointer
 constexpr size_t kPointerFields = 0x80;     // only the first fields of a structure are followed
 constexpr size_t kMaxIntBytes = 0x400;      // largest SymCrypt integer accepted (8192-bit)
-
-using KeySet = unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction>;
 
 // Reads remote memory, from the heap copy when the range lies inside it.
 vector<BYTE> Read(ULONG_PTR va, size_t size, const unsigned char* heap, const HeapSegment& info,
@@ -226,17 +225,108 @@ void ExtractRsa(ULONG_PTR handle, const vector<BYTE>& obj, const map<ULONG_PTR, 
   printf(" [!] CNG RSA key at 0x%p: no prime pair validated (%zu integers reachable)\n", (void*) handle, v.size());
 }
 
-void ExtractEcc(ULONG_PTR handle, const map<ULONG_PTR, SymInt>& ints, const cng::ObjectHeader& h, KeySet& keys) {
-  // The private scalar is the only reachable integer no longer than the curve order; it cannot be
-  // checked without the public point, so it is reported as unvalidated.
-  size_t want = CurveBytes(h.type & 0xFFFF);
-  for (const auto& [va, i] : ints) {
-    if (want ? i.be.size() > want || i.be.size() < want - 4 : i.be.size() > 66) continue;
+// Curves an MSKY object of this algorithm can hold, the likeliest first. None for DH and DSA.
+vector<ecc::Curve> CurvesOf(DWORD alg) {
+  using ecc::Curve;
+  switch (alg) {
+    case 4: case 7: return { Curve::kP256 };
+    case 5: case 8: return { Curve::kP384 };
+    case 6: case 9: return { Curve::kP521 };
+    case 10: case 11: return { Curve::kX25519, Curve::kP256, Curve::kP384, Curve::kP521 };  // named curve
+    default: return {};
+  }
+}
+
+// Value of the SymCrypt integer at `va` (big endian), empty when there is none.
+vector<BYTE> ReadInt(ULONG_PTR va, const unsigned char* heap, const HeapSegment& info, ProcessCapturer& capturer) {
+  if (va < 0x10000) return {};
+  vector<BYTE> head = Read(va, cng::kSymCryptIntHeader, heap, info, capturer);
+  if (head.size() < cng::kSymCryptIntHeader || Get<DWORD>(head, 0) != cng::kSymCryptIntType) return {};
+  DWORD cb = Get<DWORD>(head, 8);
+  if (cb <= cng::kSymCryptIntHeader || cb - cng::kSymCryptIntHeader > kMaxIntBytes) return {};
+  map<ULONG_PTR, SymInt> ints;
+  CollectInts(Read(va, cb, heap, info, capturer), va, ints);
+  auto it = ints.find(va);
+  return it == ints.end() ? vector<BYTE>{} : it->second.be;
+}
+
+void ExtractEcc(ULONG_PTR handle, ULONG_PTR object, const vector<BYTE>& obj, const cng::ObjectHeader& h,
+                const unsigned char* heap, const HeapSegment& info, ProcessCapturer& capturer, KeySet& keys,
+                KeySet* unconfirmed) {
+  // The private key is SYMCRYPT_ECKEY.piPrivateKey and is reported only when its public point d*G equals
+  // SYMCRYPT_ECKEY.poPublicKey of the same object. Earlier versions reported every reachable integer of
+  // the curve's length, unchecked: most of them were curve parameters, public coordinates or other keys.
+  const DWORD alg = h.type & 0xFFFF;
+  const vector<ecc::Curve> curves = CurvesOf(alg);
+  auto check = [&](const vector<BYTE>& value, ULONG_PTR point, ecc::Confirmed* c) {
+    for (ecc::Curve curve : curves) {
+      vector<BYTE> p = Read(point, ecc::PointSize(curve, cng::kSymCryptIntHeader, cng::kSymCryptDigitBytes), heap,
+                            info, capturer);
+      if (!p.empty() && ecc::CheckKey(curve, value, p.data(), p.size(), cng::kSymCryptIntHeader,
+                                      cng::kSymCryptDigitBytes, c))
+        return true;
+    }
+    return false;
+  };
+  auto emit = [&](const ecc::Confirmed& c, const char* source) {
+    map<string, vector<BYTE>> components{ { "d", c.key } };
+    if (c.curve == ecc::Curve::kX25519) {
+      components["u"] = c.x;
+    } else {
+      components["x"] = c.x;
+      components["y"] = c.y;
+    }
+    keys.insert(make_shared<CNGKey>(AsymmetricAlgorithm(alg), c.key, handle, h.tag, h.type, move(components), true,
+                                    map<string, string>{ { "curve", ecc::CurveName(c.curve) },
+                                                         { "check", "public point" },
+                                                         { "source", source } }));
+  };
+
+  // Field path. A null piPrivateKey next to a public point is a public-only key (e.g. an imported peer key).
+  vector<ULONG_PTR> points;
+  bool public_only = false;
+  ULONG_PTR eckey_va = Get<ULONG_PTR>(obj, cng::kEcKeyOffset);
+  vector<BYTE> eckey = eckey_va >= 0x10000 ? Read(eckey_va, 0x20, heap, info, capturer) : vector<BYTE>{};
+  if (!eckey.empty() && !curves.empty()) {
+    for (const auto& layout : cng::kEcKeyLayouts) {
+      ULONG_PTR point = Get<ULONG_PTR>(eckey, layout.public_key);
+      ULONG_PTR priv = Get<ULONG_PTR>(eckey, layout.private_key);
+      if (point < 0x10000) continue;
+      points.push_back(point);
+      if (priv == 0) public_only = true;
+      vector<BYTE> d = ReadInt(priv, heap, info, capturer);
+      ecc::Confirmed c;
+      if (!d.empty() && check(d, point, &c)) {
+        emit(c, "piPrivateKey");
+        return;
+      }
+    }
+  }
+
+  // Fallback for layouts not measured: the integers reachable from the object (the candidates of earlier
+  // versions), checked against the same public point. Candidates that fail are not keys; they are kept
+  // only on request (scan --ecc-unconfirmed), as a diagnostic list.
+  if (!unconfirmed && (public_only || points.empty())) return;
+  const size_t want = CurveBytes(alg);
+  vector<shared_ptr<Key>> rejected;
+  for (const auto& [va, i] : ReachableInts(object, obj, heap, info, capturer)) {
+    if (want ? i.be.size() > want || i.be.size() + 4 < want : i.be.size() > 66) continue;
+    ecc::Confirmed c;
+    if (!public_only) {
+      for (ULONG_PTR point : points) {
+        if (!check(i.be, point, &c)) continue;
+        emit(c, "reachable integer");
+        return;
+      }
+    }
+    if (!unconfirmed) continue;
     vector<BYTE> d(want > i.be.size() ? want - i.be.size() : 0, 0);
     d.insert(d.end(), i.be.begin(), i.be.end());
-    keys.insert(make_shared<CNGKey>(AsymmetricAlgorithm(h.type & 0xFFFF), d, handle, h.tag, h.type,
-                                    map<string, vector<BYTE>>{ { "d", d } }, false));
+    rejected.push_back(make_shared<CNGKey>(AsymmetricAlgorithm(alg), d, handle, h.tag, h.type,
+                                           map<string, vector<BYTE>>{ { "d", d } }, false,
+                                           map<string, string>{ { "diagnostic", "unconfirmed candidate, not a key" } }));
   }
+  if (unconfirmed) unconfirmed->insert(rejected.begin(), rejected.end());
 }
 
 void ExtractSecret(ULONG_PTR handle, const vector<BYTE>& obj, const cng::ObjectHeader& h, KeySet& keys) {
@@ -254,7 +344,7 @@ void ExtractSecret(ULONG_PTR handle, const vector<BYTE>& obj, const cng::ObjectH
 // Extracts the key material of one object; `handle` is the handle that points to it, or the object
 // itself when it was found without a handle.
 bool ExtractObject(ULONG_PTR handle, ULONG_PTR object, const unsigned char* heap, const HeapSegment& info,
-                   ProcessCapturer& capturer, KeySet& keys) {
+                   ProcessCapturer& capturer, KeySet& keys, KeySet* unconfirmed) {
   vector<BYTE> head = Read(object, sizeof(cng::ObjectHeader), heap, info, capturer);
   if (head.size() < sizeof(cng::ObjectHeader)) return false;
   cng::ObjectHeader h = Get<cng::ObjectHeader>(head, 0);
@@ -270,7 +360,7 @@ bool ExtractObject(ULONG_PTR handle, ULONG_PTR object, const unsigned char* heap
   if (symmetric) ExtractSymmetric(handle, obj, h, keys);
   else if (h.tag == cng::kRsaKeyTag)
     ExtractRsa(handle, obj, ReachableInts(object, obj, heap, info, capturer), h, heap, info, capturer, keys);
-  else if (h.tag == cng::kEccKeyTag) ExtractEcc(handle, ReachableInts(object, obj, heap, info, capturer), h, keys);
+  else if (h.tag == cng::kEccKeyTag) ExtractEcc(handle, object, obj, h, heap, info, capturer, keys, unconfirmed);
   else ExtractSecret(handle, obj, h, keys);
   return true;
 }
@@ -290,12 +380,12 @@ KeySet CNGScan::Scan(unsigned char* input_buffer, HeapSegment heap_info, Process
     if (is_handle) {
       // Handle and object may live in different heaps: follow the pointer.
       ULONG_PTR object = *reinterpret_cast<ULONG_PTR*>(input_buffer + off + cng::kHandleObjectOffset);
-      handles += ExtractObject(here, object, input_buffer, heap_info, capturer, keys);
+      handles += ExtractObject(here, object, input_buffer, heap_info, capturer, keys, unconfirmed_.get());
     } else if (tag == cng::kSymmetricKeyTag || tag == cng::kRsaKeyTag || tag == cng::kEccKeyTag ||
                tag == cng::kSecretTag) {
       // Objects whose handle is in a heap we did not copy (or already freed) are found by their tag.
       // Keys reached both ways are deduplicated by the key set.
-      objects += ExtractObject(here, here, input_buffer, heap_info, capturer, keys);
+      objects += ExtractObject(here, here, input_buffer, heap_info, capturer, keys, unconfirmed_.get());
     }
   }
   printf(" [i] CNG: %zu handles and %zu objects followed, %zu keys extracted\n", handles, objects, keys.size());

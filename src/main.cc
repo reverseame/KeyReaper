@@ -111,6 +111,7 @@ int main(int argc, char *argv[]) {
   bool extended_search_enabled = false;
   string dump_path = "";
   bool timing = false;
+  bool ecc_unconfirmed = false;
   ScopeOptions scope{ScopeOptions::kHeap};
   HeapEnumeration heap_enumeration{HeapEnumeration::kWalk};
 
@@ -168,6 +169,12 @@ int main(int argc, char *argv[]) {
   "export, after action (resume) and total, plus the bytes copied. Printed at the end and, with -o, written to the JSON, "
   "which becomes {\"keys\": [...], \"run\": {...}}; with --timing the JSON is written after the after action, "
   "and also when no key was found.");
+
+  scan_subcommand->add_flag("--ecc-unconfirmed", ecc_unconfirmed,
+  "Diagnostic (off by default): also list the elliptic-curve candidates of the CNG scanner whose public point does "
+  "not match their key object. They are not keys and are not part of the key list: they are printed after it and, "
+  "with -o, written to the JSON under \"ecc_unconfirmed\" (the JSON becomes {\"keys\": [...], \"run\": {...}, "
+  "\"ecc_unconfirmed\": [...]}).");
 
   // PROCESS SUBCOMMAND
   CLI::App* process_subcommand = app.add_subcommand("proc", "For manipulating all threads of the target process");
@@ -236,8 +243,10 @@ int main(int argc, char *argv[]) {
   if (action_before == ActionOptions::kKill && scan_subcommand)
     return 0;
 
-  // The JSON document {"keys", "run"} (offline input or --timing) is written at the end, after the after action.
-  const bool write_document = !output_json.empty() && (offline || timing);
+  // The JSON document {"keys", "run"} (offline input, --timing or --ecc-unconfirmed) is written at the end, after
+  // the after action.
+  const bool write_document = !output_json.empty() && (offline || timing || ecc_unconfirmed);
+  shared_ptr<KeySet> unconfirmed_ecc = ecc_unconfirmed ? make_shared<KeySet>() : nullptr;
   nlohmann::json keys_json;
   double report_ms = 0, export_ms = 0, after_ms = 0;
 
@@ -252,7 +261,7 @@ int main(int argc, char *argv[]) {
     for (auto scanner : scanners) {
       if (scanner == ScannerOptions::kCryptoAPIScan) sb.AddCryptoAPIScan();
       else if (scanner == ScannerOptions::kAESRoundKeyScan) sb.AddRoundKeyScan();
-      else if (scanner == ScannerOptions::kCNGScan) sb.AddCNGScan();
+      else if (scanner == ScannerOptions::kCNGScan) sb.AddCNGScan(unconfirmed_ecc);
     }
 
     scanner.AddScanners(sb.GetScanners());
@@ -271,6 +280,10 @@ int main(int argc, char *argv[]) {
       ProcessCapturer::PrintMemory(&key->GetKey()[0], key->GetSize());
 
       printf("---\n\n");
+    }
+    if (unconfirmed_ecc) {
+      printf("Unconfirmed elliptic-curve candidates (diagnostic, not keys): %zu\n", unconfirmed_ecc->size());
+      for (auto& candidate : *unconfirmed_ecc) cout << "  " << candidate->GetKeyAsString() << endl;
     }
     report_ms = NowMs() - t;
 
@@ -307,7 +320,7 @@ int main(int argc, char *argv[]) {
   }
   after_ms = NowMs() - t;
 
-  if (scan_subcommand->parsed() && (offline || timing)) {
+  if (scan_subcommand->parsed() && (offline || timing || ecc_unconfirmed)) {
     const ScanStats& stats = scanner.GetScanStats();
     nlohmann::json run = {
       {"mode", offline ? "offline" : "live"},
@@ -342,6 +355,11 @@ int main(int argc, char *argv[]) {
     }
     if (write_document) {
       nlohmann::json document = {{"keys", keys_json}, {"run", run}};
+      if (unconfirmed_ecc) {
+        nlohmann::json list = nlohmann::json::array();
+        for (auto& candidate : *unconfirmed_ecc) list += candidate->GetKeyAsJSON();
+        document["ecc_unconfirmed"] = list;
+      }
       cout << ScannerFacade::WriteJSON(output_json, document).GetResultInformation() << std::endl;
     }
   }

@@ -67,6 +67,25 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(nng)
 target_include_directories(common_includes INTERFACE ${nng_SOURCE_DIR}/include)
 
+# BearSSL (MIT): only the elliptic-curve point multiplication of P-256/P-384/P-521 (ec_prime_i31) and Curve25519
+# (ec_c25519_i31) and the i31 integer arithmetic, for the public-point check of the CNG scanner (src/ecc_check.cc).
+FetchContent_Declare(
+    bearssl
+    GIT_REPOSITORY https://www.bearssl.org/git/BearSSL
+    GIT_TAG        7bea48e5e850ab4cafbe68d3765cdaba13a86d6f
+)
+FetchContent_MakeAvailable(bearssl)
+set(BEARSSL_SOURCES
+    codec/ccopy.c
+    ec/ec_prime_i31.c ec/ec_c25519_i31.c ec/ec_secp256r1.c ec/ec_secp384r1.c ec/ec_secp521r1.c
+    int/i31_add.c int/i31_bitlen.c int/i31_decmod.c int/i31_decode.c int/i31_decred.c int/i31_encode.c
+    int/i31_iszero.c int/i31_modpow.c int/i31_montmul.c int/i31_muladd.c int/i31_ninv31.c int/i31_rshift.c
+    int/i31_sub.c int/i31_tmont.c int/i32_div32.c
+)
+list(TRANSFORM BEARSSL_SOURCES PREPEND "${bearssl_SOURCE_DIR}/src/")
+add_library(bearssl_ec STATIC ${BEARSSL_SOURCES})
+target_include_directories(bearssl_ec PUBLIC ${bearssl_SOURCE_DIR}/inc PRIVATE ${bearssl_SOURCE_DIR}/src)
+
 # TitanEngine
 set(TITAN_ENGINE_DIR "${CMAKE_SOURCE_DIR}/TitanEngine")
 set(TITAN_ENGINE_DLL "${TITAN_ENGINE_DIR}/TitanEngine_${ARCHITECTURE_APPEND}.dll")
@@ -91,6 +110,7 @@ add_executable(${EXECUTABLE_NAME}
     ${SOURCE_BASE_DIR}/interrogate/aes.cc
     ${SOURCE_BASE_DIR}/scanners.cc
     ${SOURCE_BASE_DIR}/cng_scanner.cc
+    ${SOURCE_BASE_DIR}/ecc_check.cc
     ${SOURCE_BASE_DIR}/key_scanner.cc
     ${SOURCE_BASE_DIR}/injection/custom_ipc.cc
     ${SOURCE_BASE_DIR}/injection/injector.cc
@@ -100,7 +120,7 @@ add_executable(${EXECUTABLE_NAME}
 )
 
 # Link nlohmann/json to your executable
-target_link_libraries(${EXECUTABLE_NAME} PRIVATE nng nlohmann_json CLI11::CLI11 tomlplusplus::tomlplusplus interrogate_include common_includes ${TITAN_ENGINE_LIB})
+target_link_libraries(${EXECUTABLE_NAME} PRIVATE nng nlohmann_json CLI11::CLI11 tomlplusplus::tomlplusplus interrogate_include common_includes bearssl_ec ${TITAN_ENGINE_LIB})
 # Executable output
 set_target_properties(${EXECUTABLE_NAME} PROPERTIES OUTPUT_NAME "${EXECUTABLE_NAME}_${ARCHITECTURE_APPEND}")
 # TitanEngine DLL dependency
