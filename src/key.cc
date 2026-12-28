@@ -262,6 +262,7 @@ nlohmann::json CryptoAPIKey::GetKeyAsJSON() const {
     {"size", GetSize()},
     {"handle",  formatted_handle}
   };
+  if (!cipher_.is_null()) json_data[GetKeyAsString()]["cipher"] = cipher_;
   return json_data;
 }
 
@@ -290,6 +291,7 @@ nlohmann::json CNGKey::GetKeyAsJSON() const {
     {"components", components}
   };
   for (const auto& [name, value] : info_) json_data[GetKeyAsString()][name] = value;
+  if (!cipher_.is_null()) json_data[GetKeyAsString()]["cipher"] = cipher_;
   return json_data;
 }
 

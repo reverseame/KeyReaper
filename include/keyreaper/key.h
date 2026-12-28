@@ -114,7 +114,8 @@ class Key {
   Key(DWORD key_size, CipherAlgorithm algorithm, unsigned char* key);
   Key(const Key& other) :
       cipher_type_(other.cipher_type_),
-      key_(other.key_ ? std::make_unique<std::vector<unsigned char>>(*other.key_) : nullptr) {}; 
+      key_(other.key_ ? std::make_unique<std::vector<unsigned char>>(*other.key_) : nullptr),
+      cipher_(other.cipher_) {};
   Key& operator=(const Key& other) = default;
 
   DWORD GetSize() const { return cipher_type_.GetSize(); };
@@ -125,6 +126,11 @@ class Key {
 
   virtual error_handling::ProgramResult ExportKeyAsBinary(std::string out_file);
   virtual nlohmann::json GetKeyAsJSON() const;
+
+  // Mode, IV and the other parameters of a symmetric key read from its object (null when there are none). Not
+  // part of the key's identity: keys are still deduplicated by algorithm and value.
+  const nlohmann::json& GetCipherParameters() const { return cipher_; }
+  void SetCipherParameters(nlohmann::json cipher) { cipher_ = std::move(cipher); }
 
   bool operator==(const Key& other) const;
 
@@ -137,6 +143,7 @@ class Key {
   void SetCipherType(KeyType type) { cipher_type_ = type; };
   KeyType cipher_type_;
   std::unique_ptr<std::vector<unsigned char>> key_;
+  nlohmann::json cipher_;
 };
 
 /** Keys deduplicated by algorithm and value (the first record of a value is kept). */

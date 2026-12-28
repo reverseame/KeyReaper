@@ -110,6 +110,24 @@ An example execution:
 PS C:\> .\KeyReaper_x86.exe scan -p 1717 -b ntpause -o "keys.json" --scanners crapi roundkey
 ```
 
+## Symmetric key records
+
+Every symmetric key in the console listing and in the JSON output (`-o`) carries a `cipher` object read from the
+key's own structures:
+
+- CryptoAPI (rsaenh) keys: `mode` (`CBC`, `ECB`, `OFB`, `CFB`, `CTS`, or `none` for RC4) and `mode_value` (KP_MODE),
+  `block_length` in bytes, `padding` and `padding_value` (KP_PADDING), `mode_bits` (KP_MODE_BITS, 0 when never set),
+  `iv` (KP_IV, the IV the program set), `in_progress` (true between a non-final `CryptEncrypt`/`CryptDecrypt` and the
+  final one) and, for CBC and CFB, `chaining_value`: the feedback register of rsaenh's internal CNG key, that is
+  KP_IV before the first call, the last ciphertext block during a non-final sequence, and zero after a final call.
+- CNG keys: `mode` (`N/A`, `CBC`, `ECB`, `CFB`, `CCM`, `GCM`) and `mode_value`, `block_length`,
+  `message_block_length` (the CFB feedback size in bytes) and, for CBC and CFB, `chaining_value`: the key's IV
+  register (`BCRYPT_INITIALIZATION_VECTOR`), that is the IV set on the key or the chaining value returned by the last
+  call that passed `pbIV` (zero after a call with `BCRYPT_BLOCK_PADDING`). CNG keeps no copy of the IV a program
+  passes to a call. The nonces of CCM and GCM are passed per call and are not in the key object.
+
+These fields do not change which keys are reported: keys are deduplicated by algorithm and value as before.
+
 ## Modifying the constants
 
 The constants used to XOR the keys can be modified if needed using the corresponding preprocessor macros.

@@ -288,6 +288,7 @@ int main(int argc, char *argv[]) {
       cout << " Key [" << i++ << "/" << keys.size() << "]: " << endl;
       cout << "  * Type: " << key->GetAlgorithm() << endl << "  * Size: " << key->GetSize() << " bytes" << endl << endl;
       ProcessCapturer::PrintMemory(&key->GetKey()[0], key->GetSize());
+      if (!key->GetCipherParameters().is_null()) cout << "  * Cipher: " << key->GetCipherParameters().dump() << endl;
 
       printf("---\n\n");
     }

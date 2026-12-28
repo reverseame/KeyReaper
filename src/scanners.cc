@@ -3,9 +3,11 @@
 #include <functional>
 #include <algorithm>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <string>
 
+#include "cng.h"
 #include "key.h"
 #include "scanners.h"
 #include "process_capturer.h"
@@ -278,6 +280,41 @@ const BYTE* FetchRemote(ULONG_PTR va, size_t size, const unsigned char* input_bu
   return copy.data();
 }
 
+// Mode, IV, padding and feedback length of an rsaenh symmetric key (layout in cryptoapi.h). `full`: the key data
+// was read up to cng_key, so the chaining value of a non-final sequence is read from rsaenh's own CNG key.
+nlohmann::json CapiCipherParameters(const cryptoapi::RSAENH_CRYPTKEY& kd, bool full, const unsigned char* input_buffer,
+                                    const HeapSegment& heap_info, ProcessCapturer& capturer) {
+  static const char* const modes[] = { "none", "CBC", "ECB", "OFB", "CFB", "CTS" };   // CRYPT_MODE_*
+  static const char* const paddings[] = { "none", "PKCS5", "random", "zero" };          // *_PADDING
+  nlohmann::json p;
+  p["mode"] = kd.cipher_mode < size(modes) ? modes[kd.cipher_mode] : "unknown";
+  p["mode_value"] = kd.cipher_mode;
+  p["block_length"] = kd.block_len;
+  if (kd.block_len == 0 || kd.block_len > sizeof kd.iv) return p;   // stream cipher (RC4): no IV or padding
+  p["padding"] = kd.padding < size(paddings) ? paddings[kd.padding] : "unknown";
+  p["padding_value"] = kd.padding;
+  p["mode_bits"] = kd.mode_bits;
+  p["iv"] = cng::Hex(kd.iv, kd.block_len);
+  p["in_progress"] = kd.in_progress != 0;
+  if (!full || (kd.cipher_mode != CRYPT_MODE_CBC && kd.cipher_mode != CRYPT_MODE_CFB)) return p;
+  const ULONG_PTR handle_va = reinterpret_cast<ULONG_PTR>(kd.cng_key);
+  if (handle_va < 0x10000) return p;
+  vector<BYTE> handle_copy, object_copy;
+  const BYTE* handle = FetchRemote(handle_va, cng::kKeyHandleSize, input_buffer, heap_info, capturer, handle_copy);
+  if (!handle || *reinterpret_cast<const DWORD*>(handle) != cng::kKeyHandleSize ||
+      *reinterpret_cast<const DWORD*>(handle + 4) != cng::kKeyHandleTag)
+    return p;
+  const ULONG_PTR object_va = *reinterpret_cast<const ULONG_PTR*>(handle + cng::kHandleObjectOffset);
+  if (object_va < 0x10000) return p;
+  const BYTE* object = FetchRemote(object_va, cng::kSymmetricKeyLengthOffset, input_buffer, heap_info, capturer,
+                                   object_copy);
+  if (!object || *reinterpret_cast<const DWORD*>(object + 4) != cng::kSymmetricKeyTag ||
+      kd.block_len > cng::kSymmetricChainingMax)
+    return p;
+  p["chaining_value"] = cng::Hex(object + cng::kSymmetricChainingOffset, kd.block_len);
+  return p;
+}
+
 // RSA and DSS keys of a handle: through the exporter DLL when `export_keys` is set (it injects into the target),
 // otherwise only reported. The CNG scanner reads the private RSA keys of rsaenh from the MSRK objects rsaenh keeps.
 void ExtractAsymmetric(HCRYPTKEY key_handle, cryptoapi::CryptoAPIProvider provider, bool export_keys,
@@ -328,15 +365,24 @@ unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Extra
     
     // RSAENH
     } else if (provider == cryptoapi::CryptoAPIProvider::kRsaEnh) {
+      // The fields up to the block length must be readable (as in every earlier version). The CNG key pointer
+      // after them is optional: a key-data block that ends a readable range still gives its key.
+      constexpr size_t kKeyDataRead = offsetof(cryptoapi::RSAENH_CRYPTKEY, unk5);
       ULONG_PTR ptr = (ULONG_PTR) unkown_struct_ptr->key_data;
-      auto key_data_struct = reinterpret_cast<const cryptoapi::RSAENH_CRYPTKEY*>(
-          FetchRemote(ptr, sizeof(cryptoapi::RSAENH_CRYPTKEY), input_buffer, heap_info, capturer, data_copy));
-      if (!key_data_struct) {
+      cryptoapi::RSAENH_CRYPTKEY key_data{};
+      bool full = true;
+      const BYTE* raw = FetchRemote(ptr, sizeof key_data, input_buffer, heap_info, capturer, data_copy);
+      if (!raw) {
+        full = false;
+        raw = FetchRemote(ptr, kKeyDataRead, input_buffer, heap_info, capturer, data_copy);
+      }
+      if (!raw) {
         printf(" [x] HCRYPTKEY 0x%p: key data 0x%p not readable, skipped\n", (void*) key_handle, (void*) ptr);
         continue;
       }
+      memcpy(&key_data, raw, full ? sizeof key_data : kKeyDataRead);
 
-      DWORD alg = key_data_struct->alg;
+      DWORD alg = key_data.alg;
       if (alg >> 16) {  // ALG_IDs are 16-bit values; a pointer here means a freed or reused structure
         printf(" [x] HCRYPTKEY 0x%p: ALG_ID 0x%lX is not valid, skipped\n", (void*) key_handle, (unsigned long) alg);
         continue;
@@ -345,24 +391,22 @@ unordered_set<shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Extra
         ExtractAsymmetric(key_handle, provider, export_keys, found_keys, capturer);
   
       } else { // symmetric algorithms
-        uint32_t key_size = key_data_struct->key_size;
+        uint32_t key_size = key_data.key_size;
         if (key_size == 0 || key_size > kMaxSymmetricKeyBytes) {
           printf(" [x] HCRYPTKEY 0x%p: key size %u is not valid, skipped\n", (void*) key_handle, key_size);
           continue;
         }
-        auto key_bytes = FetchRemote((ULONG_PTR) key_data_struct->key_bytes, key_size, input_buffer, heap_info, capturer,
+        auto key_bytes = FetchRemote((ULONG_PTR) key_data.key_bytes, key_size, input_buffer, heap_info, capturer,
                                      key_copy);
         if (!key_bytes) {
           printf(" [x] HCRYPTKEY 0x%p: key bytes 0x%p not readable, skipped\n", (void*) key_handle,
-                 key_data_struct->key_bytes);
+                 key_data.key_bytes);
           continue;
         }
-        cryptoapi::RSAENH_CRYPTKEY key_data = *key_data_struct;
-        found_keys.insert(
-          make_shared<CryptoAPIKey>(
-            CryptoAPIKey(&key_data, const_cast<unsigned char*>(key_bytes), key_handle)
-          )
-        );
+        auto record = make_shared<CryptoAPIKey>(
+            CryptoAPIKey(&key_data, const_cast<unsigned char*>(key_bytes), key_handle));
+        record->SetCipherParameters(CapiCipherParameters(key_data, full, input_buffer, heap_info, capturer));
+        found_keys.insert(record);
       }
     } else printf("[x] Unrecognized provider\n");
   }

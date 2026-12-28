@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <format>
+#include <iterator>
 #include <map>
 #include <set>
 #include <vector>
@@ -17,6 +20,35 @@
 using namespace std;
 using ProcessCapturer = process_manipulation::ProcessCapturer;
 using HeapSegment = process_manipulation::HeapSegment;
+
+namespace cng {
+
+string Hex(const BYTE* bytes, size_t n) {
+  string s;
+  s.reserve(2 * n);
+  for (size_t i = 0; i < n; i++) s.append(format("{:02X}", bytes[i]));
+  return s;
+}
+
+nlohmann::json SymmetricParameters(const BYTE* object, size_t size) {
+  nlohmann::json p;
+  if (size < kSymmetricKeyLengthOffset) return p;
+  DWORD mode, block, message;
+  memcpy(&mode, object + kSymmetricModeOffset, sizeof mode);
+  memcpy(&block, object + kSymmetricBlockLengthOffset, sizeof block);
+  memcpy(&message, object + kSymmetricMessageBlockOffset, sizeof message);
+  p["mode"] = mode < std::size(kChainingModes) ? kChainingModes[mode] : "unknown";
+  p["mode_value"] = mode;
+  p["block_length"] = block;
+  p["message_block_length"] = message;
+  // CBC and CFB carry state from call to call; ECB, CCM and GCM keep none in the object (the nonce of CCM and
+  // GCM is passed per call).
+  if ((mode == 1 || mode == 3) && block > 0 && block <= kSymmetricChainingMax)
+    p["chaining_value"] = Hex(object + kSymmetricChainingOffset, block);
+  return p;
+}
+
+}  // namespace cng
 
 namespace key_scanner {
 
@@ -174,7 +206,9 @@ void ExtractSymmetric(ULONG_PTR handle, const vector<BYTE>& obj, const cng::Obje
   DWORD len = Get<DWORD>(obj, cng::kSymmetricKeyLengthOffset);
   if (len == 0 || len > cng::kSymmetricKeyMaxLength || cng::kSymmetricKeyOffset + len > obj.size()) return;
   vector<BYTE> key(obj.begin() + cng::kSymmetricKeyOffset, obj.begin() + cng::kSymmetricKeyOffset + len);
-  keys.insert(make_shared<CNGKey>(SymmetricAlgorithm(h.type & 0xFFFF), key, handle, h.tag, h.type));
+  auto record = make_shared<CNGKey>(SymmetricAlgorithm(h.type & 0xFFFF), key, handle, h.tag, h.type);
+  record->SetCipherParameters(cng::SymmetricParameters(obj.data(), obj.size()));
+  keys.insert(record);
 }
 
 // The object's own modulus: the first SymCrypt integer of the block behind its key-data pointer. Empty when
