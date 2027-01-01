@@ -232,7 +232,8 @@ int main(int argc, char *argv[]) {
 
   // PRE-SCAN ACTIONS
   t = NowMs();
-  if (process_subcommand || scan_subcommand) {
+  bool before_ok = true;
+  {
     if (action_before != ActionOptions::kDoNothing) {
       ProgramResult pr =
       (action_before == ActionOptions::kResume) ? scanner.ResumeProcess(true) :
@@ -241,6 +242,7 @@ int main(int argc, char *argv[]) {
       (action_before == ActionOptions::kKill) ? scanner.KillProcess() :
       ErrorResult("Invalid option");
 
+      before_ok = pr.IsOk();
       cout << pr.GetResultInformation() << endl;
     } else {
       // else: perform no action over the process threads (only extract keys)
@@ -250,7 +252,11 @@ int main(int argc, char *argv[]) {
 
   const double before_ms = NowMs() - t;
 
-  if (action_before == ActionOptions::kKill && scan_subcommand)
+  // proc: the action is all there is to do. Exit code 0 when it succeeded, 1 otherwise.
+  if (process_subcommand->parsed())
+    return before_ok ? 0 : 1;
+
+  if (action_before == ActionOptions::kKill)
     return 0;
 
   // The JSON document {"keys", "run"} (offline input, --timing or --ecc-unconfirmed) is written at the end, after
@@ -261,7 +267,7 @@ int main(int argc, char *argv[]) {
   double report_ms = 0, export_ms = 0, after_ms = 0;
 
   // SCANNING
-  if (scan_subcommand) {
+  {
     if (scanners.empty()) {
       printf(" [x] No scanner selected\n");
       exit(2);
@@ -314,7 +320,7 @@ int main(int argc, char *argv[]) {
 
   // POST-SCAN ACTIONS
   t = NowMs();
-  if (scan_subcommand) {
+  {
     if (action_after != ActionOptions::kDoNothing) {
       ProgramResult pr =
         (action_after == ActionOptions::kResume) ? scanner.ResumeProcess(true) :
@@ -331,7 +337,7 @@ int main(int argc, char *argv[]) {
   }
   after_ms = NowMs() - t;
 
-  if (scan_subcommand->parsed() && (offline || timing || ecc_unconfirmed)) {
+  if (offline || timing || ecc_unconfirmed) {
     const ScanStats& stats = scanner.GetScanStats();
     nlohmann::json run = {
       {"version", "@PROJECT_VERSION@"},
