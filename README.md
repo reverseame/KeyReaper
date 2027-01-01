@@ -148,6 +148,15 @@ RSA and ECC, false for the symmetric blobs, which only have their header to go b
 (`--scope`) reaches, so blobs in image sections (.data, .bss) are not found. A key also found in its key object
 keeps the record of the object scanner.
 
+## Suspension
+
+`pause` suspends the threads one by one and takes the thread list again until a pass finds no thread to suspend
+and no thread that exited, so threads created during the pause are suspended too. It prints
+`Suspension: passes=N suspended=N gone=N failed=N` (gone: threads that exited before they could be suspended,
+failed: live threads that could not be suspended) and succeeds when no thread failed. `ntpause` suspends the
+process with `NtSuspendProcess`, and a resume in the same run (`-a resume`) undoes it with `NtResumeProcess`.
+`proc -p PID -a ACTION` exits with 0 when the action succeeded and 1 otherwise.
+
 ## Modifying the constants
 
 The constants used to XOR the keys can be modified if needed using the corresponding preprocessor macros.
