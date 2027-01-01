@@ -69,6 +69,22 @@ class CNGScan : public ScanStrategy {
   std::shared_ptr<KeySet> unconfirmed_;
 };
 
+/**
+ * Exported key blobs in the scanned memory: CryptoAPI PRIVATEKEYBLOB (BLOBHEADER + 'RSA2' RSAPUBKEY) and the
+ * bare 'RSA2' RSAPUBKEY body, PLAINTEXTKEYBLOB; CNG BCRYPT_RSAPRIVATE_BLOB ('RSA2'), BCRYPT_RSAFULLPRIVATE_BLOB
+ * ('RSA3'), BCRYPT_ECCPRIVATE_BLOB (P-256, P-384, P-521) and BCRYPT_KEY_DATA_BLOB ('KDBM'). An RSA blob counts
+ * only when p * q == n, an ECC blob only when d * G is the blob's public point. Symmetric blobs are checked by
+ * their header and length alone and reported as not validated.
+ */
+class BlobScan : public ScanStrategy {
+ public:
+  BlobScan() = default;
+  std::unordered_set<std::shared_ptr<Key>, Key::KeyHashFunction, Key::KeyHashFunction> Scan(unsigned char* input_buffer, process_manipulation::HeapSegment heap_info, process_manipulation::ProcessCapturer& capturer) const override;
+
+  std::string GetName() const override { return "Key Blob Scanner"; };
+  std::string GetId() const override { return "blob"; };
+};
+
 class RoundKeyScan : public ScanStrategy {
  public:
   RoundKeyScan() = default;
@@ -104,6 +120,7 @@ class ScannerBuilder {
   void AddCryptoAPIScan(bool export_keys = false);
   void AddRoundKeyScan();
   void AddCNGScan(std::shared_ptr<KeySet> unconfirmed_ecc = nullptr);
+  void AddBlobScan();
 
   ScannerVector GetScanners();
 
@@ -112,8 +129,17 @@ class ScannerBuilder {
   bool crapi_export_keys_ = false;
   bool do_round_key_scan_ = false;
   bool do_cng_scan_ = false;
+  bool do_blob_scan_ = false;
   std::shared_ptr<KeySet> unconfirmed_ecc_;
 };
+
+/**
+ * `size` bytes at the remote address `va`: in the copy `input_buffer` of `heap_info` when the whole range lies
+ * inside it, otherwise read from the process (or dump) into `copy`. nullptr when the range cannot be read in full.
+ */
+const BYTE* FetchRemote(ULONG_PTR va, size_t size, const unsigned char* input_buffer,
+                        const process_manipulation::HeapSegment& heap_info,
+                        process_manipulation::ProcessCapturer& capturer, std::vector<BYTE>& copy);
 
 } // namespace key_scanner
 

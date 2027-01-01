@@ -47,6 +47,14 @@ bool CheckKey(Curve curve, const std::vector<uint8_t>& stored, const uint8_t* po
               size_t header, size_t digit_bytes, Confirmed* out);
 
 /**
+ * True when `d` (big endian, leading zeros allowed) is a private key of `curve` (P-256, P-384 or P-521) whose
+ * public point d*G is the affine point (`x`, `y`), each big endian of the curve's coordinate length, as in a
+ * BCRYPT_ECCKEY_BLOB. Fills `out` when it is.
+ */
+bool CheckAffine(Curve curve, const std::vector<uint8_t>& d, const uint8_t* x, const uint8_t* y, size_t len,
+                 Confirmed* out);
+
+/**
  * True when the big-endian integer `value` (leading zeros allowed) is a parameter of a supported curve: p, n,
  * a, b and the generator's coordinates of P-256, P-384 and P-521, and p, the order, A and the base point
  * (u, v) of Curve25519. SymCrypt keeps them in integers next to the keys, so they are never reported.

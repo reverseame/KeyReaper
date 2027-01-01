@@ -128,6 +128,7 @@ add_executable(${EXECUTABLE_NAME}
     ${SOURCE_BASE_DIR}/interrogate/aes.cc
     ${SOURCE_BASE_DIR}/scanners.cc
     ${SOURCE_BASE_DIR}/cng_scanner.cc
+    ${SOURCE_BASE_DIR}/blob_scanner.cc
     ${SOURCE_BASE_DIR}/ecc_check.cc
     ${SOURCE_BASE_DIR}/key_scanner.cc
     ${SOURCE_BASE_DIR}/injection/custom_ipc.cc

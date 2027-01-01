@@ -36,6 +36,10 @@ void ScannerBuilder::AddCNGScan(shared_ptr<KeySet> unconfirmed_ecc) {
   unconfirmed_ecc_ = move(unconfirmed_ecc);
 }
 
+void ScannerBuilder::AddBlobScan() {
+  do_blob_scan_ = true;
+}
+
 ScannerVector ScannerBuilder::GetScanners() {
 
   unique_ptr<vector<unique_ptr<ScanStrategy>>> strategies = make_unique<vector<unique_ptr<ScanStrategy>>>();
@@ -48,6 +52,11 @@ ScannerVector ScannerBuilder::GetScanners() {
 
   if (do_cng_scan_) {
     strategies->push_back(make_unique<CNGScan>(unconfirmed_ecc_));
+  }
+
+  // After the object scanners (a key found in its object keeps that record) and before the round-key search.
+  if (do_blob_scan_) {
+    strategies->push_back(make_unique<BlobScan>());
   }
 
   if (do_round_key_scan_) {

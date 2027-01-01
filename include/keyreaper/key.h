@@ -195,6 +195,31 @@ class CNGKey : public Key {
   std::map<std::string, std::string> info_;
 };
 
+/**
+ * Key read from an exported key blob found in memory (CryptoAPI PRIVATEKEYBLOB, PLAINTEXTKEYBLOB or the bare
+ * RSAPUBKEY body of a private key; CNG BCRYPT_RSAPRIVATE/RSAFULLPRIVATE, ECCPRIVATE and KEY_DATA_BLOB).
+ * `format` names the blob format, `address` is where the blob starts. `key` is p || q for RSA (big endian,
+ * blob order), the private scalar for ECC and the key bytes for symmetric keys. `validated`: p * q == n, or
+ * d * G equal to the blob's public point; symmetric blobs cannot be validated.
+ */
+class BlobKey : public Key {
+ public:
+  BlobKey(CipherAlgorithm algorithm, std::vector<unsigned char> key, std::string format, ULONG_PTR address,
+          bool validated, std::map<std::string, std::vector<unsigned char>> components = {},
+          std::map<std::string, std::string> info = {})
+      : Key(static_cast<DWORD>(key.size()), algorithm, key.data()), format_(std::move(format)), address_(address),
+        validated_(validated), components_(std::move(components)), info_(std::move(info)) {};
+
+  nlohmann::json GetKeyAsJSON() const override;
+
+ private:
+  std::string format_;
+  ULONG_PTR address_;
+  bool validated_;
+  std::map<std::string, std::vector<unsigned char>> components_;
+  std::map<std::string, std::string> info_;
+};
+
 class CrAPIKeyWrapper {
  public:
   CrAPIKeyWrapper(HCRYPTKEY key_handle) : key_handle_(key_handle), algorithm_(0) {};

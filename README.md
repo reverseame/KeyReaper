@@ -101,7 +101,7 @@ Options:
   -o,--output TEXT REQUIRED   Output file for the keys JSON. If not specified, no file is exported. If a file exists with the same name, it gets overwritten.
   -p,--pid UINT:NONNEGATIVE REQUIRED
                               PID of the target process
-  --scanners ENUM:Scanners (crapi, roundkey) ... REQUIRED
+  --scanners ENUM:Scanners (blob, cng, crapi, roundkey) ... REQUIRED
                               Scanners to extract keys with. You can pick one or more.
 ```
 
@@ -127,6 +127,26 @@ key's own structures:
   passes to a call. The nonces of CCM and GCM are passed per call and are not in the key object.
 
 These fields do not change which keys are reported: keys are deduplicated by algorithm and value as before.
+
+## Key blob records
+
+The `blob` scanner finds exported key blobs in the scanned memory, for programs that keep a key only as the
+blob they exported (for example after destroying the key object):
+
+| `format` | Blob | Check |
+|---|---|---|
+| `capi-PRIVATEKEYBLOB` | CryptoAPI BLOBHEADER (PRIVATEKEYBLOB, version 2, CALG_RSA_KEYX or CALG_RSA_SIGN) and RSAPUBKEY 'RSA2' | p * q == n |
+| `capi-RSA2-body` | the same RSAPUBKEY 'RSA2' and key material without a BLOBHEADER before it | p * q == n |
+| `capi-PLAINTEXTKEYBLOB` | BLOBHEADER (PLAINTEXTKEYBLOB, version 2) with AES, DES, 3DES, RC2 or RC4 and a key length that algorithm allows | none |
+| `cng-RSAPRIVATE`, `cng-RSAFULLPRIVATE` | BCRYPT_RSAKEY_BLOB 'RSA2' or 'RSA3' | p * q == n |
+| `cng-ECCPRIVATE` | BCRYPT_ECCKEY_BLOB, ECDH or ECDSA private, P-256, P-384, P-521 or generic magic | d * G equals the blob's (x, y) |
+| `cng-KEY_DATA_BLOB` | BCRYPT_KEY_DATA_BLOB 'KDBM' version 1, 8 (reported as DES), 16, 24 or 32 (reported as AES) bytes | none |
+
+Records have `"api": "blob"`, `format`, `address` (start of the blob), `algorithm`, `size`, `validated` (true for
+RSA and ECC, false for the symmetric blobs, which only have their header to go by) and `components`: `p`, `q`,
+`n`, `e` for RSA (the key value is p || q), `d`, `x`, `y` and `curve` for ECC. Blobs are read where the scope
+(`--scope`) reaches, so blobs in image sections (.data, .bss) are not found. A key also found in its key object
+keeps the record of the object scanner.
 
 ## Modifying the constants
 

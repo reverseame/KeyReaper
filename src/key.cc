@@ -295,6 +295,27 @@ nlohmann::json CNGKey::GetKeyAsJSON() const {
   return json_data;
 }
 
+nlohmann::json BlobKey::GetKeyAsJSON() const {
+  nlohmann::json components;
+  for (const auto& [name, value] : components_) {
+    string s;
+    for (BYTE b : value) s.append(format("{:02X}", b));
+    components[name] = s;
+  }
+  nlohmann::json json_data;
+  json_data[GetKeyAsString()] = {
+    {"api", "blob"},
+    {"format", format_},
+    {"address", format("0x{:0{}X}", address_, sizeof(void*) * 2)},
+    {"algorithm", GetAlgorithm()},
+    {"size", GetSize()},
+    {"validated", validated_},
+    {"components", components}
+  };
+  for (const auto& [name, value] : info_) json_data[GetKeyAsString()][name] = value;
+  return json_data;
+}
+
 bool CryptoAPIKey::operator==(const CryptoAPIKey &other) const {
   return other.GetOriginalHandle() == GetOriginalHandle();
 }

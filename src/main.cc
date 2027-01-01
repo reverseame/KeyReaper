@@ -25,7 +25,7 @@ using namespace std;
 namespace fs = std::filesystem;
 
 enum class ActionOptions : int { kPause, kNtPause, kResume, kKill, kDoNothing };
-enum class ScannerOptions : int { kCryptoAPIScan, kAESRoundKeyScan, kCNGScan };
+enum class ScannerOptions : int { kCryptoAPIScan, kAESRoundKeyScan, kCNGScan, kBlobScan };
 
 std::map<std::string, ActionOptions> actions_map {
   {"resume", ActionOptions::kResume },
@@ -39,6 +39,7 @@ std::map<std::string, ScannerOptions> scanners_map {
   {"roundkey", ScannerOptions::kAESRoundKeyScan },
   {"crapi", ScannerOptions::kCryptoAPIScan },
   {"cng", ScannerOptions::kCNGScan },
+  {"blob", ScannerOptions::kBlobScan },
 };
 
 enum class ScopeOptions : int { kHeap, kPrivate };
@@ -278,6 +279,7 @@ int main(int argc, char *argv[]) {
       if (scanner == ScannerOptions::kCryptoAPIScan) sb.AddCryptoAPIScan(capi_export);
       else if (scanner == ScannerOptions::kAESRoundKeyScan) sb.AddRoundKeyScan();
       else if (scanner == ScannerOptions::kCNGScan) sb.AddCNGScan(unconfirmed_ecc);
+      else if (scanner == ScannerOptions::kBlobScan) sb.AddBlobScan();
     }
 
     scanner.AddScanners(sb.GetScanners());

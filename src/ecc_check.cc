@@ -186,6 +186,25 @@ bool CheckX25519(const CurveDef& c, const vector<uint8_t>& v, const uint8_t* poi
 
 }  // namespace
 
+bool CheckAffine(Curve curve, const vector<uint8_t>& d, const uint8_t* x, const uint8_t* y, size_t len,
+                 Confirmed* out) {
+  if (curve == Curve::kX25519) return false;
+  const CurveDef& c = Def(curve);
+  const vector<uint8_t> v = Strip(d);
+  if (v.empty() || !Less(v, c.n)) return false;
+  vector<uint8_t> k(c.scalar_bytes - v.size(), 0);
+  k.insert(k.end(), v.begin(), v.end());
+  array<uint8_t, 1 + 2 * 66> q{};
+  const size_t qlen = br_ec_prime_i31.mulgen(q.data(), k.data(), k.size(), c.bearssl_id);
+  if (qlen != 1 + 2 * len || q[0] != 0x04) return false;
+  if (memcmp(q.data() + 1, x, len) != 0 || memcmp(q.data() + 1 + len, y, len) != 0) return false;
+  out->curve = curve;
+  out->key = k;
+  out->x.assign(x, x + len);
+  out->y.assign(y, y + len);
+  return true;
+}
+
 const char* CurveName(Curve curve) {
   switch (curve) {
     case Curve::kP256: return "P-256";
