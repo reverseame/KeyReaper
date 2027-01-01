@@ -22,6 +22,7 @@ using Key = key_scanner::Key;
 #include <vector>
 #include <algorithm>
 #include <set>
+#include <map>
 using namespace std;
 
 #include <iostream>
@@ -193,6 +194,7 @@ SIZE_T GetRegionSize(HANDLE hProcess, ULONG_PTR heapBase) {
 }
 
 nt_suspend::pNtSuspendProcess ProcessCapturer::fNtPauseProcess = nullptr; // static class member
+nt_suspend::pNtResumeProcess ProcessCapturer::fNtResumeProcess = nullptr; // static class member
 
 SIZE_T HeapSegment::GetSize() const {
   return size_;
@@ -364,30 +366,79 @@ ProgramResult ProcessCapturer::PauseProcess(std::vector<DWORD> excluded_tids, bo
     return ErrorResult(PROC_SUSP_ERR_MSG);
   }
 
-  vector<DWORD> thread_list;
-  ProgramResult enumeration_result = EnumerateThreads(&thread_list);
-  if (enumeration_result.IsErr()) return enumeration_result; // Retrieve error yield
+  // The handles of the suspended threads stay open until the last pass: while a handle is open the thread
+  // object exists, so its TID cannot be given to a new thread, and a TID found in a later snapshot that is in
+  // `suspended` is the same thread. A TID that is not (a new thread, or a reused TID) is opened again and
+  // checked to belong to this process.
+  std::map<DWORD, HANDLE> suspended;
+  std::set<DWORD> gone, failed;
+  const ULONGLONG start = GetTickCount64();
+  int passes = 0;
+  bool quiet = false;
+  ProgramResult enumeration_result = OkResult("");
 
-  RemoveCommonItems(thread_list, excluded_tids);
+  while (!quiet && passes < kMaxPausePasses && GetTickCount64() - start < kMaxPauseMs) {
+    vector<DWORD> thread_list;
+    enumeration_result = EnumerateThreads(&thread_list);
+    if (enumeration_result.IsErr()) break;
+    passes++;
+    RemoveCommonItems(thread_list, excluded_tids);
 
-  // Errors will overwrite this variable. If there are not, the program will return this
-  ProgramResult func_result = OkResult("All process' threads paused");
+    quiet = true;
+    std::set<DWORD> failed_now;
+    for (DWORD tid : thread_list) {
+      if (suspended.count(tid)) continue;
 
-  for (auto thread_id : thread_list) {
+      HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, tid);
+      if (thread == NULL) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_INVALID_PARAMETER) {  // no thread with this TID any more: it exited
+          if (gone.insert(tid).second) quiet = false;
+        } else {
+          printf("[%lu] Could not open thread (error %lu)\n", tid, error);
+          failed_now.insert(tid);
+        }
+        continue;
+      }
+      if (GetProcessIdOfThread(thread) != pid_) {  // the TID was reused by a thread of another process
+        CloseHandle(thread);
+        if (gone.insert(tid).second) quiet = false;
+        continue;
+      }
 
-    ProgramResult pause_result = PauseSingleThread(thread_id);
-    if (pause_result.IsErr()) {
-      func_result = pause_result;
-      break;
+      const DWORD count = SuspendThread(thread);
+      if (count != (DWORD) -1) {
+        printf("[%lu] Suspension count: %lu\n", tid, count + 1);
+        suspended[tid] = thread;
+        quiet = false;
+        continue;
+      }
+      // A thread that is exiting cannot be suspended: give it a moment to finish.
+      const DWORD error = GetLastError();
+      if (WaitForSingleObject(thread, 50) == WAIT_OBJECT_0) {
+        if (gone.insert(tid).second) quiet = false;
+      } else {
+        printf("[%lu] Could not suspend thread (error %lu)\n", tid, error);
+        failed_now.insert(tid);
+      }
+      CloseHandle(thread);
     }
+    failed.swap(failed_now);  // threads that still could not be suspended in the last pass
   }
+  for (auto& entry : suspended) CloseHandle(entry.second);
 
-  if (func_result.IsOk()) suspended_ = true;
-  return func_result;
+  printf("Suspension: passes=%d suspended=%zu gone=%zu failed=%zu\n", passes, suspended.size(), gone.size(), failed.size());
+  if (enumeration_result.IsErr()) return enumeration_result;
+  if (!failed.empty()) return ErrorResult(THEAD_PAUSE_ERR_MSG);
+  if (!quiet) return ErrorResult("Threads were still being created when the pass limit was reached");
+  suspended_ = true;
+  nt_paused_ = false;
+  return OkResult("All process' threads paused");
 }
 
 error_handling::ProgramResult ProcessCapturer::PauseProcessNt(bool force_pause) {
   if (proc_handle_ == NULL) return ErrorResult("The handle to the process was not open");
+  if (!force_pause && IsSuspended()) return ErrorResult(PROC_SUSP_ERR_MSG);
   if (fNtPauseProcess == nullptr) {
     ProgramResult exports_result = InitializeExports();
     if (exports_result.IsErr()) {
@@ -400,8 +451,11 @@ error_handling::ProgramResult ProcessCapturer::PauseProcessNt(bool force_pause) 
   ProgramResult func_result = OkResult("Successfully paused the process");
   NTSTATUS pause_result = fNtPauseProcess(process);
   if (pause_result < 0) {
-    printf("ERROR: %u", pause_result);
+    printf("ERROR: 0x%08lX\n", (unsigned long) pause_result);
     func_result = ErrorResult("Could not pause process using NT");
+  } else {
+    suspended_ = true;
+    nt_paused_ = true;
   }
   CloseHandle(process);
 
@@ -413,6 +467,22 @@ ProgramResult ProcessCapturer::ResumeProcess(bool force_resume) {
 
   if (!force_resume && !IsSuspended()) {
     return ErrorResult(PROC_STILL_RUN_ERR_MSG);
+  }
+
+  // Suspended by NtSuspendProcess in this run: undo exactly that suspension.
+  if (nt_paused_) {
+    HANDLE process = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, pid_);
+    if (process == NULL) return ErrorResult("Could not open the process to resume it");
+    NTSTATUS resume_result = fNtResumeProcess(process);
+    CloseHandle(process);
+    if (resume_result < 0) {
+      printf("ERROR: 0x%08lX\n", (unsigned long) resume_result);
+      return ErrorResult("Could not resume the process using NT");
+    }
+    printf("[i] Resumed with NtResumeProcess\n");
+    suspended_ = false;
+    nt_paused_ = false;
+    return OkResult("All process' threads resumed");
   }
 
   vector<DWORD> thread_list;
@@ -473,10 +543,11 @@ error_handling::ProgramResult ProcessCapturer::PauseSingleThread(DWORD th32Threa
   // Pause thread
   DWORD suspension_count = SuspendThread(thread_handle);
   if (suspension_count == (DWORD) - 1) {
-    // TODO include exact number in error text with a formatter
+    printf("[%lu] Could not suspend thread (error %lu)\n", th32ThreadID_to_pause, GetLastError());
     func_result = ErrorResult(THEAD_PAUSE_ERR_MSG);
+  } else {
+    printf("[%lu] Suspension count: %lu\n", th32ThreadID_to_pause, suspension_count + 1);
   }
-  printf("[%u] Suspension count: %u\n", th32ThreadID_to_pause, suspension_count + 1);
   
   CloseHandle(thread_handle);
   return func_result;
@@ -536,8 +607,9 @@ error_handling::ProgramResult ProcessCapturer::InitializeExports() {
   
   } else {
     ProcessCapturer::fNtPauseProcess = (nt_suspend::pNtSuspendProcess) GetProcAddress(ntdll_handle, "NtSuspendProcess");
-    if (ProcessCapturer::fNtPauseProcess == NULL) {
-      func_result = ErrorResult("Could not initialize NtResumeProcess function");
+    ProcessCapturer::fNtResumeProcess = (nt_suspend::pNtResumeProcess) GetProcAddress(ntdll_handle, "NtResumeProcess");
+    if (ProcessCapturer::fNtPauseProcess == NULL || ProcessCapturer::fNtResumeProcess == NULL) {
+      func_result = ErrorResult("Could not initialize the NtSuspendProcess and NtResumeProcess functions");
     }
   }
 

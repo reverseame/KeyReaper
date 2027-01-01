@@ -21,6 +21,9 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 typedef NTSTATUS(NTAPI *pNtSuspendProcess)(
   HANDLE ProcessHandle
 );
+typedef NTSTATUS(NTAPI *pNtResumeProcess)(
+  HANDLE ProcessHandle
+);
 }
 
 typedef NTSTATUS (NTAPI* pNtQueryVirtualMemory)(
@@ -109,6 +112,13 @@ class ProcessCapturer {
   /**
    * Pauses the process associated with the object by 
    * pausing all of its threads.
+   *
+   * Threads may be created and may exit while the process is being paused, so the thread list is taken
+   * again after every pass until a pass finds no thread to suspend and no thread that exited (at most
+   * kMaxPausePasses passes and kMaxPauseMs milliseconds). A thread that exits before it is suspended is
+   * counted as gone and does not stop the pause; a thread that is alive and cannot be suspended is counted
+   * as failed. Prints "Suspension: passes=N suspended=N gone=N failed=N". Succeeds when the last pass was
+   * quiet and no thread failed.
    * 
    * @param excluded_tids The Thread IDs (TID) that will be
    *        excluded from the pause.
@@ -122,7 +132,8 @@ class ProcessCapturer {
 
   /**
    * Pauses the process associated with the object by using an
-   * undocumented API function called NtPauseProcess.
+   * undocumented API function called NtSuspendProcess. A later ResumeProcess
+   * on the same object resumes it with NtResumeProcess.
    * 
    * @param force_pause Forces the program to pause even if 
    *        it was already suspended before, or something else
@@ -158,6 +169,9 @@ class ProcessCapturer {
    * Does not check if the thread belongs to the captured process or not.
    */
   error_handling::ProgramResult PauseSingleThread(DWORD th32ThreadID);
+
+  static constexpr int kMaxPausePasses = 64;
+  static constexpr ULONGLONG kMaxPauseMs = 10000;
 
   /**
    * Resumes a thread given its TID by reducing the pause count to zero.
@@ -314,9 +328,11 @@ class ProcessCapturer {
   pNtQueryInformationProcess fnNtQueryInformationProcess_;
   pNtQueryVirtualMemory fnNtQueryVirtualMemory_;
   static nt_suspend::pNtSuspendProcess fNtPauseProcess;
+  static nt_suspend::pNtResumeProcess fNtResumeProcess;
   custom_ipc::CustomClient injection_client_;
   DWORD pid_;
   int suspended_;
+  bool nt_paused_ = false;  // suspended by PauseProcessNt: resumed with NtResumeProcess
   bool is_privileged_;
   bool is_controller_dll_injected_; //  to keep track of the injection status (injected or not)
   bool injection_failed_; // the injected thread timed out (frozen target): do not inject again
