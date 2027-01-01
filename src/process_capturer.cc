@@ -324,13 +324,13 @@ error_handling::ProgramResult ProcessCapturer::EnumerateThreads(std::vector<DWOR
 
   THREADENTRY32 thread_entry;
   thread_entry.dwSize = sizeof(THREADENTRY32);
+  // A successful Thread32First returned an entry. GetLastError is not checked after it: the call does not reset
+  // the last error, so ERROR_NO_MORE_FILES left by the previous enumeration (or a failed call in between) made the
+  // second and later enumerations of one run fail.
   BOOL copied = Thread32First(thread_snapshot, &thread_entry);
   if (!copied) {
-    func_result = ErrorResult(THREAD_SNAP_FIRST_ERR_MSG);
-      
-  } else if (GetLastError() == ERROR_NO_MORE_FILES) {
-  func_result = ErrorResult(THREAD_SNAP_NO_INFO_ERR_MSG);
-
+    func_result = ErrorResult(GetLastError() == ERROR_NO_MORE_FILES ? THREAD_SNAP_NO_INFO_ERR_MSG
+                                                                     : THREAD_SNAP_FIRST_ERR_MSG);
   } else {
     do {
       if (thread_entry.th32OwnerProcessID == pid_) {
